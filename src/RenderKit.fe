@@ -8,6 +8,7 @@ import stdio;
 import time;
 import shadow from "./core/Shadow";
 import lighting from "./core/Lighting";
+import post from "./core/Post";
 import geo from "./core/Geometry";
 import spatial from "./core/Bounds";
 import cam from "./core/Camera";
@@ -286,6 +287,44 @@ export class DirectionalLight extend Light {}
 export class PointLight extend Light {}
 export class SpotLight extend Light {}
 
+export def Bloom(strength = 0.5, threshold = 1) {
+    var e = post.Effect("Glow");
+    e.Strength = strength;
+    e.Threshold = threshold;
+    return e;
+}
+
+export def ToneMapping(exposure = 1) {
+    var e = post.Effect("Tone");
+    e.Exposure = exposure;
+    return e;
+}
+
+export def FXAA() { return post.Effect("FXAA"); }
+
+export def SSAO(radius = 0.5, strength = 1) {
+    var e = post.Effect("AO");
+    e.Radius = radius;
+    e.Strength = strength;
+    return e;
+}
+
+export def DepthOfField(focus = 5, focalLength = 50, fStop = 2.8) {
+    var e = post.Effect("Focus");
+    e.Focus = focus;
+    e.FocalLength = focalLength;
+    e.FStop = fStop;
+    return e;
+}
+
+export def ColorGrade() { return post.Effect("Grade"); }
+
+export def TAA(strength = 0.9) {
+    var e = post.Effect("TAA");
+    e.Strength = strength;
+    return e;
+}
+
 export class Scene extend Group {
     var ShadowBudget = 12;
     // One-based active light index. Zero disables the shadow coverage overlay.
@@ -294,10 +333,7 @@ export class Scene extend Group {
     var Environment: render.Texture;
     var EnvironmentIntensity = 1;
     var EnvironmentRotation = 0;
-    var Hdr = false;
-    var Exposure = 1;
-    var Bloom = 0;
-    var BloomThreshold = 1;
+    var Post: post.Chain = post.Chain();
 
     def Scene() {
         this.Background = [0.045,0.065,0.12,1];
@@ -310,6 +346,7 @@ export class Skeleton {
     var InverseBind: Array<math.Mat4> = [];
     private var matrices: ByteBuffer;
     private var palette: render.Texture;
+    private var previous: render.Texture;
     private var stamp: number;
 
     def Skeleton(joints: Array<Group>, inverseBind: Array<math.Mat4>) {
@@ -319,12 +356,20 @@ export class Skeleton {
         this.matrices = ByteBuffer(64*joints.Length);
     }
 
-    def Update(d: render.Device, world: math.Mat4, frame: number) {
+    def Update(d: render.Device, world: math.Mat4, frame: number, motion: bool) {
         if (this.stamp != frame || this.palette == null || this.palette.IsDisposed()) {
             var inverse = world.Inverse();
             for (var i=0; i<this.Joints.Length; i+=1) {
                 var bone = inverse.Mul(this.Joints[i].WorldMatrix()).Mul(this.InverseBind[i]);
                 bone.WriteToBuffer(this.matrices,64*i);
+            }
+            if (motion) {
+                var swap = this.previous;
+                this.previous = this.palette;
+                this.palette = swap;
+            } else if (this.previous!=null) {
+                this.previous.Dispose();
+                this.previous = null;
             }
             if (this.palette == null || this.palette.IsDisposed()) {
                 this.palette = render.Texture.Create(d,4,this.Joints.Length,"RGBA32F",this.matrices,
@@ -346,10 +391,21 @@ export class Skeleton {
         return result;
     }
 
-    def Dispose() { if (this.palette != null) { this.palette.Dispose(); } }
+    def Previous() {
+        if (this.previous==null || this.previous.IsDisposed()) { return this.palette; }
+        return this.previous;
+    }
+
+    def Dispose() {
+        if (this.palette!=null) { this.palette.Dispose(); }
+        if (this.previous!=null) { this.previous.Dispose(); }
+    }
 }
 
 export class Mesh extend Group {
+    var LastMotionFrame = -1;
+    var LastMotionWorld: math.Mat4;
+    var LastWeights: Array<number> = [];
     var Skin: Skeleton;
     var FirstIndex = 0;
     var IndexCount = -1;
@@ -475,6 +531,24 @@ export class InstancedMesh extend Mesh {
             this.previous = m;
         }
         return this.estimate;
+    }
+
+    private var motionStream: ByteBuffer;
+    private var prior: Array<math.Mat4> = [];
+
+    def SubmitMotion(device: render.Device, valid: bool) {
+        if (this.motionStream==null) {
+            this.motionStream = ByteBuffer(this.Count()*144);
+            this.prior.SetLength(this.Count());
+            valid = false;
+        }
+        for (var i=0; i<this.Count(); i+=1) {
+            this.motionStream.CopyFrom(this.data,i*144,i*80,80);
+            if (!valid) { this.prior[i] = this.matrices[i]; }
+            this.prior[i].WriteToBuffer(this.motionStream,i*144+80);
+            this.prior[i] = this.matrices[i];
+        }
+        device.DrawInstanced(this.Count(),144,this.motionStream);
     }
 
     def Submit(device: render.Device) {
@@ -790,6 +864,13 @@ export class Renderer {
     private var matrix: ByteBuffer;
     private var settings: render.Uniform;
     private var effects: lighting.Lighting;
+    private var composer: post.Composer;
+    private var oldMVP: render.Uniform;
+    private var oldDepth: render.Uniform;
+    private var oldBones: render.Uniform;
+    private var oldWeights: render.Uniform;
+    private var velocity: render.Uniform;
+    var GeometryDrawCalls: number;
     var DrawCalls: number;
 
     def Renderer(device: render.Device, shaders = "src/shaders") {
@@ -804,6 +885,12 @@ export class Renderer {
         this.homogeneous = device.GetCapabilities().HomogeneousDepth;
         this.basic = lighting.Surface(device,shaders,"Basic");
         this.effects = lighting.Lighting(device,shaders);
+        this.composer = post.Composer(device,shaders);
+        this.oldMVP = render.Uniform.Create(device,"u_rkOldMVP","Mat4");
+        this.oldDepth = render.Uniform.Create(device,"u_rkOldDepth","Vec4");
+        this.oldWeights = render.Uniform.Create(device,"u_rkOldWeights","Vec4",8);
+        this.oldBones = render.Uniform.Create(device,"s_rkOldBones","Sampler");
+        this.velocity = render.Uniform.Create(device,"u_rkVelocity","Vec4");
         this.shadows = shadow.System(device,shaders);
         this.flags = render.Uniform.Create(device,"u_rkFlags","Vec4");
         this.normal = render.Uniform.Create(device, "u_rkNormal", "Mat4");
@@ -826,7 +913,7 @@ export class Renderer {
         if (mesh.Skin != null) {
             joints = mesh.Skin.Joints.Length;
             if (g.RequiredJoints == 0 || g.RequiredJoints>joints) { throw Error("invalid skin for geometry"); }
-            d.SetTexture(8,this.bones,mesh.Skin.Update(d,world,renderSerial));
+            d.SetTexture(8,this.bones,mesh.Skin.Update(d,world,renderSerial,this.composer.NeedMotion));
         } else if (g.RequiredJoints>0) { d.SetTexture(8,this.bones,this.white); }
         if (g.MorphCount>0) {
             if (mesh.Weights.Length != g.MorphCount) { throw Error("morph weight count mismatch"); }
@@ -837,7 +924,48 @@ export class Renderer {
         d.SetUniform(this.deform,[g.MorphCount,g.Vertices.Length/g.Format.Stride,joints,0]);
     }
 
-    private def DrawMesh(mesh: Mesh, world: math.Mat4, depth: bool, receive: bool) {
+    def NormalDepthTexture(): render.Texture {
+        if (this.composer.NormalDepth==null) { return null; }
+        return this.composer.NormalDepth.Texture;
+    }
+
+    def MotionTexture(): render.Texture {
+        if (this.composer.Motion==null) { return null; }
+        return this.composer.Motion.Texture;
+    }
+
+    def HasHistory() { return this.composer.HistoryValid; }
+
+    private def BindMotion(mesh: Mesh, world: math.Mat4) {
+        var d = this.device;
+        var c = this.composer;
+        var valid = c.HistoryValid && mesh.LastMotionFrame==renderSerial-1;
+        var mvp = math.Mat4.Identity();
+        var modelView = mvp;
+        var active = 0;
+        if (valid) {
+            mvp = c.PreviousVP.Mul(mesh.LastMotionWorld);
+            modelView = c.PreviousView.Mul(mesh.LastMotionWorld);
+            active = 1;
+        }
+        mvp.WriteToBuffer(this.matrix);
+        d.SetUniform(this.oldMVP,this.matrix);
+        d.SetUniform(this.oldDepth,[-modelView.Get(2,0),-modelView.Get(2,1),-modelView.Get(2,2),-modelView.Get(2,3)]);
+        d.SetUniform(this.velocity,[1/c.Motion.Texture.Width,1/c.Motion.Texture.Height,active,0]);
+        if (mesh.Geometry.RequiredJoints>0) {
+            if (mesh.Skin!=null) { d.SetTexture(9,this.oldBones,mesh.Skin.Previous()); }
+            else { d.SetTexture(9,this.oldBones,this.white); }
+        }
+        if (mesh.LastWeights.Length==0) { mesh.LastWeights.SetLength(32); }
+        if (valid) { d.SetUniform(this.oldWeights,mesh.LastWeights); }
+        else { d.SetUniform(this.oldWeights,this.values); }
+        for (var i=0; i<mesh.Geometry.MorphCount; i+=1) { mesh.LastWeights[i] = mesh.Weights[i]; }
+        mesh.LastMotionFrame = renderSerial;
+        mesh.LastMotionWorld = world;
+        return valid;
+    }
+
+    private def DrawMesh(mesh: Mesh, world: math.Mat4, depth: bool, receive: bool, auxiliary = 0) {
         var d = this.device;
         var mat = mesh.Surface;
         var blend = mat.AlphaMode == "BLEND";
@@ -871,6 +999,20 @@ export class Renderer {
         }
         mesh.NormalMatrix().WriteToBuffer(this.matrix);
         d.SetUniform(this.normal,this.matrix);
+        if (auxiliary!=0) {
+            var valid = false;
+            if (auxiliary==2) {
+                this.composer.Velocity.Bind(skin,false,instanced);
+                valid = this.BindMotion(mesh,world);
+            } else { this.composer.Geometry.Bind(skin,false,instanced); }
+            if (instanced) {
+                var batch = mesh as InstancedMesh;
+                if (auxiliary==2) { batch.SubmitMotion(d,valid); }
+                else { batch.Submit(d); }
+            } else { d.Draw(); }
+            this.GeometryDrawCalls += 1;
+            return;
+        }
         if (mat is StandardMaterial && !mat.Unlit) {
             var pbr = mat as StandardMaterial;
             var strength = pbr.NormalScale;
@@ -888,6 +1030,22 @@ export class Renderer {
         if (instanced) { (mesh as InstancedMesh).Submit(d); }
         else { d.Draw(); }
         this.DrawCalls += 1;
+    }
+
+    private def GeometryPass(items: Array<DrawItem>, frustum: spatial.Frustum, mode: number) {
+        var d = this.device;
+        var buffer = this.composer.NormalDepth;
+        if (mode==2) { buffer = this.composer.Motion; }
+        d.BeginPass(buffer.Target,{Color:[0,0,0,0],Depth:1});
+        try {
+            d.SetViewTransform(this.view,this.composer.Projection);
+            for (var i=0; i<items.Length; i+=1) {
+                var draw = items[i];
+                if (draw.Item.Surface.AlphaMode=="BLEND") { continue; }
+                if (draw.Bounds!=null && !frustum.Intersects(draw.Bounds)) { continue; }
+                this.DrawMesh(draw.Item,draw.World,false,false,mode);
+            }
+        } finally { d.EndPass(); }
     }
 
     private def Submit(items: Array<DrawItem>, frustum: spatial.Frustum, depth: bool) {
@@ -954,19 +1112,20 @@ export class Renderer {
         var linear = 0;
         var hasEnvironment = 0;
         if (scene.Environment != null) { hasEnvironment = 1; }
-        if (scene.Hdr || scene.Environment != null || scene.Bloom > 0 || scene.Exposure != 1) {
-            linear = 1;
-            destination = this.effects.Prepare(w,h,scene.Bloom);
-        }
         this.effects.PrepareEnvironment(scene.Environment);
         var projection = camera.Projection(aspect,this.homogeneous);
+        renderSerial += 1;
+        if (this.composer.Prepare(scene.Post,camera,projection,target,w,h,renderSerial)) {
+            linear = 1;
+            destination = this.composer.Scene.Target;
+        }
         var eye = camera.Position;
         var perspective = 1;
         if (camera.OrthoHeight > 0) {
             eye = eye.Sub(camera.Target).Normalize();
             perspective = 0;
         }
-        renderSerial += 1;
+        this.GeometryDrawCalls = 0;
         this.ShadowDrawCalls = 0;
         this.DrawCalls = 0;
         this.view = camera.View();
@@ -984,13 +1143,16 @@ export class Renderer {
             try { this.Submit(items,this.shadows.Frustum(i),true); }
             finally { d.EndPass(); }
         }
+        var frustum = spatial.Frustum(projection.Mul(this.view),this.homogeneous);
+        if (this.composer.NeedGeometry) { this.GeometryPass(items,frustum,1); }
+        if (this.composer.NeedMotion) { this.GeometryPass(items,frustum,2); }
         d.BeginPass(destination, {Color: scene.Background, Depth: 1});
         try {
             this.shadows.Bind(camera,scene.ShadowDebug);
-            d.SetViewTransform(this.view,projection);
+            d.SetViewTransform(this.view,this.composer.Projection);
             d.SetUniform(this.settings,[linear,scene.EnvironmentIntensity,scene.EnvironmentRotation/math.Tau,hasEnvironment]);
             d.SetUniform(this.eye, [eye.X,eye.Y,eye.Z,perspective]);
-            this.Submit(items,spatial.Frustum(projection.Mul(this.view),this.homogeneous),false);
+            this.Submit(items,frustum,false);
             for (var i=0; i<this.queue.Length; i+=1) {
                 var draw = this.queue[i];
                 this.DrawMesh(draw.Item,draw.World,false,draw.Receive);
@@ -1000,7 +1162,7 @@ export class Renderer {
             d.EndPass();
         }
         if (linear == 1) {
-            this.effects.Resolve(target,scene.Exposure,scene.Bloom,scene.BloomThreshold);
+            this.composer.Resolve(this.view,renderSerial);
         }
     }
 }
@@ -1015,9 +1177,9 @@ export class Application {
 
     def WasPressed(key: string) { return this.pressed.Contains(key); }
 
-    def Application(width = 1100, height = 720, title = "RenderKit", backend = "d3d11", shaders = "src/shaders") {
+    def Application(width = 1100, height = 720, title = "RenderKit", backend = "d3d11", shaders = "src/shaders", hidden = false) {
         lighting.RequireBackend(backend);
-        this.Window = window.Create({Width: width, Height: height, Title: title, Resizable: true, HighDpi: true});
+        this.Window = window.Create({Width: width, Height: height, Title: title, Resizable: true, HighDpi: true, Hidden: hidden});
         try {
             this.Device = render.Device.Create(this.Window, {Backend: backend, VSync: true});
             this.Graphics = Renderer(this.Device, shaders);

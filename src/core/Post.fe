@@ -1,0 +1,364 @@
+import math;
+import render;
+import lighting from "./Lighting";
+import geo from "./Geometry";
+import cam from "./Camera";
+
+// All color passes consume and produce linear RGB. The final display pass
+// is the only place where the sRGB transfer function is applied.
+export class Effect {
+    var Kind: string;
+    var Enabled = true;
+    var Strength = 1;
+    var Threshold = 1;
+    var Radius = 0.5;
+    var Bias = 0.025;
+    var Focus = 5;
+    var FocalLength = 50;
+    var FStop = 2.8;
+    var NearBlur = 10;
+    var FarBlur = 10;
+    var Exposure = 1;
+    var Contrast = 1;
+    var WhiteBalance: math.Vec3;
+    var Lut: render.Texture;
+
+    def Effect(kind: string) {
+        this.Kind = kind;
+        this.WhiteBalance = math.Vec3.One();
+    }
+}
+
+export class Chain {
+    var Enabled = true;
+    var Scale = 1;
+    var Output = "color";
+    var Passes: Array<Effect> = [];
+    var Revision: number;
+
+    def Add(effect: Effect) {
+        this.Passes.Add(effect);
+        this.ResetHistory();
+        return effect;
+    }
+    def Remove(effect: Effect) {
+        var i = this.Passes.IndexOf(effect);
+        if (i>=0) { this.Passes.RemoveAt(i); this.ResetHistory(); }
+    }
+    def Move(fromIndex: number, toIndex: number) {
+        if (fromIndex<0 || fromIndex>=this.Passes.Length || toIndex<0 || toIndex>=this.Passes.Length ||
+            fromIndex!=math.Floor(fromIndex) || toIndex!=math.Floor(toIndex)) { throw Error("invalid pass index"); }
+        var item = this.Passes[fromIndex];
+        this.Passes.RemoveAt(fromIndex);
+        this.Passes.Insert(toIndex,item);
+        this.ResetHistory();
+    }
+    def ResetHistory() { this.Revision += 1; }
+}
+
+def Surface(d: render.Device, directory: string, motion: bool) {
+    var prefix = "";
+    if (motion) { prefix = "#define RK_MOTION 1\n"; }
+    var ps = lighting.Source(directory,"Coverage")+"\n"+lighting.Source(directory,"Geometry");
+    return lighting.SurfacePass(d,prefix+lighting.Source(directory,"Mesh"),prefix+ps,false,"Geometry");
+}
+
+def Radical(index: number, base: number) {
+    var result = 0;
+    var factor = 1/base;
+    while (index>0) {
+        result += (index%base)*factor;
+        index = math.Floor(index/base);
+        factor /= base;
+    }
+    return result;
+}
+
+export class Composer {
+    var Geometry: lighting.SurfacePass;
+    var Velocity: lighting.SurfacePass;
+    var NormalDepth: lighting.Buffer;
+    var Motion: lighting.Buffer;
+    var HistoryValid: bool;
+    var PreviousView: math.Mat4;
+    var PreviousVP: math.Mat4;
+    var PreviousFrame = -1;
+    var NeedGeometry: bool;
+    var NeedMotion: bool;
+    var Scene: lighting.Buffer;
+    var Projection: math.Mat4;
+    private var d: render.Device;
+    private var directory: string;
+    private var quad: geo.Geometry;
+    private var programs: Array<render.Pipeline> = [];
+    private var names: Array<string> = [];
+    private var source: render.Uniform;
+    private var info: render.Uniform;
+    private var extra: render.Uniform;
+    private var aux: render.Uniform;
+    private var size: render.Uniform;
+    private var params: render.Uniform;
+    private var second: render.Uniform;
+    private var levels: Array<lighting.Buffer> = [];
+    private var ping: Array<lighting.Buffer> = [];
+    private var history: Array<lighting.Buffer> = [];
+    private var ao: lighting.Buffer;
+    private var width: number;
+    private var height: number;
+    private var current: number;
+    private var step: number;
+    private var temporal: bool;
+    private var chain: Chain;
+    private var camera: cam.Camera;
+    private var revision: number;
+    private var signature: string;
+    private var target: render.RenderTarget;
+    private var oldPosition: math.Vec3;
+    private var oldForward: math.Vec3;
+    private var oldProjection: Array<number> = [];
+
+    def Composer(device: render.Device, directory: string) {
+        this.d = device;
+        this.directory = directory;
+        this.quad = geo.Plane(2,2);
+        this.source = render.Uniform.Create(device,"s_rkSource","Sampler");
+        this.info = render.Uniform.Create(device,"s_rkInfo","Sampler");
+        this.extra = render.Uniform.Create(device,"s_rkExtra","Sampler");
+        this.aux = render.Uniform.Create(device,"s_rkAux","Sampler");
+        this.size = render.Uniform.Create(device,"u_rkPixel","Vec4");
+        this.params = render.Uniform.Create(device,"u_rkParams","Vec4");
+        this.second = render.Uniform.Create(device,"u_rkSecond","Vec4");
+        this.Geometry = Surface(device,directory,false);
+        this.Velocity = Surface(device,directory,true);
+    }
+
+    private def Program(name: string) {
+        var i = this.names.IndexOf(name);
+        if (i>=0) { return this.programs[i]; }
+        var vs = lighting.Source(this.directory,"Screen");
+        var ps: string;
+        if (name=="Blur") { ps = lighting.Source(this.directory,"Bloom"); }
+        else { ps = "#define RK_"+name+" 1\n"+lighting.Source(this.directory,"Composite"); }
+        var shader = render.Shader.CreateHlsl(this.d,vs,ps);
+        var program = render.Pipeline.Create(this.d,{Shader:shader,Cull:"none",DepthTest:"none",DepthWrite:false});
+        this.names.Add(name);
+        this.programs.Add(program);
+        return program;
+    }
+
+    private def Clear(buffers: Array<lighting.Buffer>) {
+        while (buffers.Length>0) { buffers.Pop().Dispose(); }
+    }
+
+    private def Release() {
+        this.Clear(this.levels);
+        this.Clear(this.ping);
+        this.Clear(this.history);
+        if (this.Scene!=null) { this.Scene.Dispose(); this.Scene = null; }
+        if (this.NormalDepth!=null) { this.NormalDepth.Dispose(); this.NormalDepth = null; }
+        if (this.Motion!=null) { this.Motion.Dispose(); this.Motion = null; }
+        if (this.ao!=null) { this.ao.Dispose(); this.ao = null; }
+        this.HistoryValid = false;
+        this.PreviousFrame = -1;
+        this.target = null;
+        this.camera = null;
+        this.chain = null;
+    }
+
+    def Prepare(chain: Chain, camera: cam.Camera, projection: math.Mat4, target: render.RenderTarget,
+                w: number, h: number, frame: number) {
+        this.NeedGeometry = false;
+        this.NeedMotion = false;
+        this.temporal = false;
+        this.Projection = projection;
+        if (!chain.Enabled || (chain.Passes.Length==0 && chain.Output=="color" && chain.Scale==1)) {
+            this.Release();
+            return false;
+        }
+        if (!math.IsFinite(chain.Scale) || chain.Scale<=0 || chain.Scale>4) { throw Error("invalid post scale"); }
+        w = math.Max(1,math.Round(w*chain.Scale));
+        h = math.Max(1,math.Round(h*chain.Scale));
+        if (w!=this.width || h!=this.height) { this.Release(); }
+        this.width = w;
+        this.height = h;
+        if (this.Scene==null) { this.Scene = lighting.Buffer(this.d,w,h,true); }
+        var key = chain.Output;
+        if (key!="color" && key!="linear" && key!="depth" && key!="normals" && key!="motion") { throw Error("unknown post output"); }
+        this.NeedGeometry = key!="color" && key!="linear";
+        this.NeedMotion = key=="motion";
+        var tone = false;
+        var glow = false;
+        var ambient = false;
+        for (var i=0; i<chain.Passes.Length; i+=1) {
+            var effect = chain.Passes[i];
+            if (!effect.Enabled || (chain.Output!="color" && chain.Output!="linear")) { continue; }
+            var k = effect.Kind;
+            key += "/"+k;
+            if (k=="TAA") {
+                if (this.temporal) { throw Error("only one TAA pass is allowed"); }
+                this.temporal = true;
+                this.NeedMotion = true;
+            } else if (k=="Tone") {
+                if (tone) { throw Error("only one tone mapping pass is allowed"); }
+                tone = true;
+            } else if (k=="AO") { ambient = true; this.NeedGeometry = true; }
+            else if (k=="Focus") { this.NeedGeometry = true; }
+            else if (k=="Glow") { glow = true; }
+            else if (k!="FXAA" && k!="Grade") { throw Error("unknown post effect "+k); }
+        }
+        if (!glow) { this.Clear(this.levels); }
+        if (!ambient && this.ao!=null) { this.ao.Dispose(); this.ao = null; }
+        if (this.NeedMotion) { this.NeedGeometry = true; }
+        if (!this.NeedMotion && this.Motion!=null) { this.Motion.Dispose(); this.Motion = null; }
+        if (!this.NeedGeometry && this.NormalDepth!=null) { this.NormalDepth.Dispose(); this.NormalDepth = null; }
+        if (this.NeedGeometry && this.NormalDepth==null) { this.NormalDepth = lighting.Buffer(this.d,w,h,true); }
+        if (this.NeedMotion && this.Motion==null) { this.Motion = lighting.Buffer(this.d,w,h,true); }
+
+        var forward = camera.Target.Sub(camera.Position).Normalize();
+        this.HistoryValid = this.NeedMotion && this.PreviousFrame==frame-1 && this.chain==chain &&
+            this.camera==camera && this.target==target && this.revision==chain.Revision && this.signature==key;
+        var values = projection.ToArray();
+        if (this.HistoryValid) {
+            if (this.oldPosition.Sub(camera.Position).Length()>math.Max(1,camera.Position.Sub(camera.Target).Length()*0.5) ||
+                this.oldForward.Dot(forward)<0.8) { this.HistoryValid = false; }
+            for (var i=0; i<16; i+=1) {
+                if (math.Abs(values[i]-this.oldProjection[i])>0.0001) { this.HistoryValid = false; }
+            }
+        }
+        this.PreviousFrame = -1;
+        this.camera = camera;
+        this.oldPosition = camera.Position;
+        this.oldForward = forward;
+        this.oldProjection = values;
+        this.chain = chain;
+        this.revision = chain.Revision;
+        this.signature = key;
+        this.target = target;
+        if (!this.HistoryValid) { this.step = 0; }
+        if (this.temporal) {
+            this.step = this.step%8+1;
+            var jitter = math.Vec3.Create((2*Radical(this.step,2)-1)/w,(2*Radical(this.step,3)-1)/h,0);
+            this.Projection = math.Mat4.Translate(jitter).Mul(projection);
+        } else { this.Clear(this.history); }
+        return true;
+    }
+
+    private def Draw(name: string, input: render.Texture, destination: render.RenderTarget, a: Array<number>,
+                     b: Array<number>, extra: render.Texture = null, aux: render.Texture = null) {
+        var d = this.d;
+        var program = this.Program(name);
+        d.BeginPass(destination);
+        try {
+            d.SetPipeline(program);
+            d.SetTexture(0,this.source,input);
+            if (this.NeedGeometry) { d.SetTexture(1,this.info,this.NormalDepth.Texture); }
+            if (extra!=null) { d.SetTexture(2,this.extra,extra); }
+            if (aux!=null) { d.SetTexture(3,this.aux,aux); }
+            d.SetUniform(this.size,[1/input.Width,1/input.Height,input.Width,input.Height]);
+            d.SetUniform(this.params,a);
+            d.SetUniform(this.second,b);
+            this.quad.Bind(d);
+            d.Draw();
+        } finally { d.EndPass(); }
+    }
+
+    private def Next(input: render.Texture) {
+        var index = 0;
+        if (this.ping.Length>0 && input==this.ping[0].Texture) { index = 1; }
+        if (index==this.ping.Length) { this.ping.Add(lighting.Buffer(this.d,this.width,this.height)); }
+        return this.ping[index];
+    }
+
+    private def Bloom(input: render.Texture, output: lighting.Buffer, e: Effect) {
+        var wide = input;
+        var threshold = e.Threshold;
+        var factor = 2;
+        for (var i=0; i<6; i+=2) {
+            if (this.levels.Length==i) {
+                var w = math.Ceil(this.width/factor);
+                var h = math.Ceil(this.height/factor);
+                this.levels.Add(lighting.Buffer(this.d,w,h));
+                this.levels.Add(lighting.Buffer(this.d,w,h));
+            }
+            var temp = this.levels[i];
+            this.Draw("Blur",wide,temp.Target,[1/wide.Width,0,threshold,math.Max(0.001,threshold*0.4)],[0,0,0,0]);
+            this.Draw("Blur",temp.Texture,this.levels[i+1].Target,[0,1/temp.Texture.Height,-1,0],[0,0,0,0]);
+            wide = this.levels[i+1].Texture;
+            factor *= 2;
+            threshold = -1;
+        }
+        this.Draw("Glow",input,output.Target,[e.Strength,0,0,0],[0,0,0,0],this.levels[1].Texture,wide);
+    }
+
+    private def Temporal(input: render.Texture, e: Effect) {
+        if (this.history.Length==0) {
+            this.history.Add(lighting.Buffer(this.d,this.width,this.height));
+            this.history.Add(lighting.Buffer(this.d,this.width,this.height));
+        }
+        var mix = 0;
+        if (this.HistoryValid) { mix = math.Clamp(e.Strength,0,0.98); }
+        var next = this.history[1-this.current];
+        this.Draw("TAA",input,next.Target,[mix,0,0,0],[0,0,0,0],this.history[this.current].Texture,this.Motion.Texture);
+        this.current = 1-this.current;
+        return next.Texture;
+    }
+
+    private def Apply(input: render.Texture, e: Effect) {
+        if (e.Kind=="TAA") { return this.Temporal(input,e); }
+        var dest = this.Next(input);
+        if (e.Kind=="Glow") { this.Bloom(input,dest,e); }
+        else if (e.Kind=="AO") {
+            if (e.Radius<=0 || e.Bias<0) { throw Error("invalid SSAO parameters"); }
+            if (this.ao==null) { this.ao = lighting.Buffer(this.d,this.width,this.height); }
+            var p = this.Projection;
+            var ortho = p.Get(3,3);
+            var offsetX = -p.Get(0,2)+p.Get(0,3);
+            var offsetY = -p.Get(1,2)+p.Get(1,3);
+            this.Draw("AO",input,this.ao.Target,[e.Radius,e.Bias,e.Strength,ortho],
+                      [1/p.Get(0,0),1/p.Get(1,1),offsetX,offsetY]);
+            this.Draw("Denoise",input,dest.Target,[e.Radius,0,0,0],[0,0,0,0],this.ao.Texture);
+        } else if (e.Kind=="Focus") {
+            var f = e.FocalLength/1000;
+            if (f<=0 || e.Focus<=f || e.FStop<=0 || e.NearBlur<0 || e.FarBlur<0) { throw Error("invalid lens"); }
+            var scale = f*f*this.height/(2*0.024*e.FStop*(e.Focus-f));
+            this.Draw("Focus",input,dest.Target,[e.Focus,scale,e.NearBlur,e.FarBlur],[0,0,0,0]);
+        } else if (e.Kind=="Grade") {
+            var n = 0;
+            if (e.Lut!=null) {
+                n = e.Lut.Height;
+                if (e.Lut.IsCube || n<2 || e.Lut.Width!=n*n) { throw Error("expected N*N by N LUT"); }
+            }
+            var wb = e.WhiteBalance;
+            var table = e.Lut;
+            if (table==null) { table = input; }
+            this.Draw("Grade",input,dest.Target,[wb.X,wb.Y,wb.Z,e.Exposure],[e.Contrast,n,e.Strength,0],table);
+        } else {
+            this.Draw(e.Kind,input,dest.Target,[e.Exposure,e.Strength,0,0],[0,0,0,0]);
+        }
+        return dest.Texture;
+    }
+
+    def Resolve(view: math.Mat4, frame: number) {
+        var input = this.Scene.Texture;
+        if (this.chain.Output=="color" || this.chain.Output=="linear") {
+            for (var i=0; i<this.chain.Passes.Length; i+=1) {
+                var e = this.chain.Passes[i];
+                if (e.Enabled) { input = this.Apply(input,e); }
+            }
+            var finalPass = "Display";
+            if (this.chain.Output=="linear") { finalPass = "Linear"; }
+            this.Draw(finalPass,input,this.target,[0,0,0,0],[0,0,0,0]);
+        } else {
+            var kind = 0;
+            if (this.chain.Output=="normals") { kind = 1; }
+            var motion = input;
+            if (this.chain.Output=="motion") { kind = 2; motion = this.Motion.Texture; }
+            this.Draw("Inspect",input,this.target,[kind,this.camera.Near,this.camera.Far,0],[0,0,0,0],motion);
+        }
+        if (this.NeedMotion) {
+            this.PreviousView = view;
+            this.PreviousVP = this.Projection.Mul(view);
+            this.PreviousFrame = frame;
+        }
+    }
+}

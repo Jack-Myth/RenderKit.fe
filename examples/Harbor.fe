@@ -5,13 +5,17 @@ import os;
 
 def main() {
     var args = os.Args();
-    var app = rk.Application(1200,760,"RenderKit   /   Harbor     S  Shadows     P  Soft edges     L  Move sun     A  Pause boat","d3d11");
+    var capture = args.Length>0 && args[0]=="capture";
+    if (capture && args.Length<2) { throw Error("capture requires an output path"); }
+    var backend = "d3d11";
+    if (capture && args.Length>2) { backend = args[2]; }
+    var app = rk.Application(1200,760,"RenderKit   /   Harbor     S  Shadows     P  Soft edges     L  Move sun     A  Pause boat",backend,"src/shaders",capture);
     try {
         var scene = rk.Scene();
         var sun = rk.DirectionalLight();
         scene.Add(sun);
-        scene.Hdr = true;
-        scene.Bloom = 0.13;
+        scene.Post.Add(rk.Bloom(0.13));
+        scene.Post.Add(rk.ToneMapping());
         sun.Intensity = 3;
         scene.Environment = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
         scene.EnvironmentIntensity = 0.6;
@@ -35,7 +39,6 @@ def main() {
         var controls = rk.OrbitControls(camera);
         var angle = -0.97;
         var moving = false;
-        var capture = args.Length == 2 && args[0] == "capture";
         while (capture || app.Poll(controls)) {
             if (app.WasPressed("S")) {
                 if (sun.Shadow == null) { sun.Shadow = shadow; }

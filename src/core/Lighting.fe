@@ -72,12 +72,12 @@ export class SurfacePass {
     }
 }
 
-def ScreenPass(d: render.Device, directory: string, name: string) {
+export def ScreenPass(d: render.Device, directory: string, name: string) {
     var shader = render.Shader.CreateHlsl(d,Source(directory,"Screen"),Source(directory,name));
     return render.Pipeline.Create(d,{Shader:shader,Cull:"none",DepthTest:"none",DepthWrite:false});
 }
 
-class Buffer {
+export class Buffer {
     var Target: render.RenderTarget;
     var Texture: render.Texture;
 
@@ -102,20 +102,12 @@ export class Lighting {
     private var occlusion: render.Uniform;
     private var emissive: render.Uniform;
     private var emission: render.Uniform;
-    private var blur: render.Pipeline;
-    private var composite: render.Pipeline;
     private var source: render.Uniform;
     private var environment: render.Uniform;
     private var orm: render.Uniform;
     private var normals: render.Uniform;
-    private var filter: render.Uniform;
-    private var output: render.Uniform;
-    private var nearGlow: render.Uniform;
-    private var farGlow: render.Uniform;
     private var cached: render.Texture;
     private var atlas: Buffer;
-    private var scene: Buffer;
-    private var levels: Array<Buffer> = [];
 
     def Lighting(device: render.Device, directory: string) {
         this.device = device;
@@ -129,10 +121,6 @@ export class Lighting {
         this.emission = render.Uniform.Create(device,"u_rkEmission","Vec4");
         this.orm = render.Uniform.Create(device,"s_rkOrm","Sampler");
         this.normals = render.Uniform.Create(device,"s_rkNormals","Sampler");
-        this.filter = render.Uniform.Create(device,"u_rkFilter","Vec4");
-        this.output = render.Uniform.Create(device,"u_rkOutput","Vec4");
-        this.nearGlow = render.Uniform.Create(device,"s_rkNear","Sampler");
-        this.farGlow = render.Uniform.Create(device,"s_rkFar","Sampler");
     }
 
     private def Screen(pipeline: render.Pipeline, input: render.Texture) {
@@ -178,68 +166,5 @@ export class Lighting {
         this.device.SetTexture(1,this.environment,env);
         this.device.SetTexture(2,this.orm,orm);
         this.device.SetTexture(3,this.normals,normals);
-    }
-
-    private def Pair(w: number, h: number, factor: number) {
-        var width = math.Max(1,math.Ceil(w/factor));
-        var height = math.Max(1,math.Ceil(h/factor));
-        this.levels.Add(Buffer(this.device,width,height));
-        this.levels.Add(Buffer(this.device,width,height));
-    }
-
-    private def ClearLevels() {
-        while (this.levels.Length > 0) { this.levels.Pop().Dispose(); }
-    }
-
-    def Prepare(w: number, h: number, bloom: number) {
-        if (this.composite == null) { this.composite = ScreenPass(this.device,this.directory,"Composite"); }
-        if (this.scene == null || this.scene.Target.Width != w || this.scene.Target.Height != h) {
-            var replacement = Buffer(this.device,w,h,true);
-            if (this.scene != null) { this.scene.Dispose(); }
-            this.scene = replacement;
-            this.ClearLevels();
-        }
-        if (bloom > 0 && this.levels.Length != 6) {
-            if (this.blur == null) { this.blur = ScreenPass(this.device,this.directory,"Bloom"); }
-            this.ClearLevels();
-            this.Pair(w,h,2);
-            this.Pair(w,h,4);
-            this.Pair(w,h,8);
-        }
-        return this.scene.Target;
-    }
-
-    private def Blur(input: render.Texture, index: number, dx: number, dy: number, threshold: number) {
-        var buffer = this.levels[index];
-        this.device.BeginPass(buffer.Target);
-        try {
-            this.Screen(this.blur,input);
-            this.device.SetUniform(this.filter,[dx,dy,threshold,math.Max(0.001,threshold*0.4)]);
-            this.device.Draw();
-        } finally { this.device.EndPass(); }
-        return buffer.Texture;
-    }
-
-    def Resolve(target: render.RenderTarget, exposure: number, bloom: number, threshold: number) {
-        var input = this.scene.Texture;
-        var narrow = input;
-        var wide = input;
-        if (bloom > 0) {
-            for (var i=0; i<6; i+=2) {
-                var temp = this.Blur(wide,i,1/wide.Width,0,threshold);
-                wide = this.Blur(temp,i+1,0,1/temp.Height,-1);
-                if (i == 0) { narrow = wide; }
-                threshold = -1;
-            }
-        }
-        var d = this.device;
-        d.BeginPass(target);
-        try {
-            this.Screen(this.composite,input);
-            d.SetTexture(1,this.nearGlow,narrow);
-            d.SetTexture(2,this.farGlow,wide);
-            d.SetUniform(this.output,[exposure,bloom,1/input.Width,1/input.Height]);
-            d.Draw();
-        } finally { d.EndPass(); }
     }
 }

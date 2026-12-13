@@ -32,14 +32,15 @@ def Lantern(scene: rk.Scene) {
 
 def main() {
     var args = os.Args();
+    var capture = args.Length>0 && args[0]=="capture";
+    if (capture && args.Length<2) { throw Error("capture requires an output path"); }
     var backend = "d3d11";
-    if (args.Length>2) { backend = args[2]; }
-    var app = rk.Application(1200,760,"RenderKit   /   Night Harbor    D  Debug    S  Shadows    L  Lantern    A  Pause",backend);
+    if (capture && args.Length>2) { backend = args[2]; }
+    var app = rk.Application(1200,760,"RenderKit   /   Night Harbor    D  Debug    S  Shadows    L  Lantern    A  Pause",backend,"src/shaders",capture);
     try {
         var scene = rk.Scene();
-        scene.Hdr = true;
-        scene.Bloom = 0.53;
-        scene.BloomThreshold = 0.58;
+        scene.Post.Add(rk.Bloom(0.53,0.58));
+        scene.Post.Add(rk.ToneMapping());
         scene.Environment = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
         scene.EnvironmentIntensity = 0.055;
         var moon = rk.DirectionalLight();
@@ -94,7 +95,6 @@ def main() {
         camera.Position = math.Vec3.Create(5.2,6.6,10);
         camera.Target = math.Vec3.Create(0,1.7,0);
         var controls = rk.OrbitControls(camera);
-        var capture = args.Length>=2 && args[0]=="capture";
         var seconds = 0;
         while (capture || app.Poll(controls)) {
             if (app.WasPressed("S")) { scene.ShadowBudget = 12-scene.ShadowBudget; }

@@ -23,7 +23,7 @@ try {
             Write-Host 'noop (logic only, pixel checks skipped)'
         } else {
             $env:SDL_VIDEO_DRIVER = $driver
-            Write-Host "$b (GPU readback enabled)"
+            Write-Host "$b (hidden window, GPU readback enabled)"
         }
         foreach ($test in $tests) {
             & $exe run $test.FullName -- $b

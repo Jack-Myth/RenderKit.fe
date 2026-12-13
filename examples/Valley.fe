@@ -98,13 +98,26 @@ def Landscape() {
 
 def main() {
     var args = os.Args();
+    var capture = args.Length>0 && args[0]=="capture";
+    if (capture && args.Length<2) { throw Error("capture requires an output path"); }
     var backend = "d3d11";
-    if (args.Length>2) { backend = args[2]; }
-    var app = rk.Application(1200,760,"RenderKit   /   Valley    A  Pause    S  Shadows",backend);
+    if (capture && args.Length>2) { backend = args[2]; }
+    var app = rk.Application(1200,760,"RenderKit   /   Valley    F  Lens    D  Buffers    T  TAA    A  Pause    S  Shadows",backend,"src/shaders",capture);
     try {
         var scene = rk.Scene();
         scene.Background = [0.35,0.62,0.78,1];
-        scene.Hdr = true;
+        var lens = (args.Length>0 && args[0]=="lens") || (args.Length>3 && args[3]=="lens");
+        var temporal = scene.Post.Add(rk.TAA());
+        temporal.Enabled = false;
+        var ambient = scene.Post.Add(rk.SSAO(1.45,1.25));
+        var optics = scene.Post.Add(rk.DepthOfField(78,475,1.35));
+        optics.NearBlur = 18;
+        optics.FarBlur = 18;
+        var grade = scene.Post.Add(rk.ColorGrade());
+        grade.WhiteBalance = math.Vec3.Create(1.15,1,0.88);
+        grade.Contrast = 1.055;
+        scene.Post.Add(rk.ToneMapping());
+        var edges = scene.Post.Add(rk.FXAA());
         scene.ShadowBudget = 1;
         scene.Environment = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
         scene.EnvironmentIntensity = 0.54;
@@ -122,14 +135,32 @@ def main() {
         var blocks = Landscape();
         var batch = blocks.Build();
         scene.Add(batch);
-        var camera = rk.OrthographicCamera(45);
+        var camera = rk.OrthographicCamera(45,1,160);
         camera.Position = math.Vec3.Create(38,43,54);
         camera.Target = math.Vec3.Create(0,1.9,0);
         var controls = rk.OrbitControls(camera);
-        var capture = args.Length>=2 && args[0]=="capture";
+        var updateLens = true;
+        var views: Array<string> = ["color","depth","normals","motion"];
+        var view = 0;
         var time = 0;
         var paused = false;
         while (capture || app.Poll(controls)) {
+            if (app.WasPressed("F")) { lens = !lens; updateLens = true; }
+            if (app.WasPressed("D")) {
+                view = (view+1)%views.Length;
+                scene.Post.Output = views[view];
+            }
+            if (app.WasPressed("T")) { temporal.Enabled = !temporal.Enabled; }
+            if (updateLens) {
+                updateLens = false;
+                ambient.Enabled = lens;
+                grade.Enabled = lens;
+                optics.Enabled = lens;
+                camera.OrthoHeight = 45;
+                if (lens) { camera.OrthoHeight = 18; }
+                scene.Post.ResetHistory();
+            }
+            edges.Enabled = lens && !temporal.Enabled;
             if (app.WasPressed("S")) { scene.ShadowBudget = 1-scene.ShadowBudget; }
             if (app.WasPressed("A")) { paused = !paused; }
             if (!paused) {

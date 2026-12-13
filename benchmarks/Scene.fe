@@ -73,7 +73,7 @@ def Measure(d: render.Device, renderer: rk.Renderer, target: render.RenderTarget
 def main() {
     var backend = "d3d11";
     if (os.Args().Length>0) { backend = os.Args()[0]; }
-    var win = window.Create({Width:320,Height:200,Title:"RenderKit benchmark"});
+    var win = window.Create({Width:320,Height:200,Title:"RenderKit benchmark",Hidden:true});
     var d = render.Device.Create(win,{Backend:backend,VSync:false});
     try {
         var renderer = rk.Renderer(d);

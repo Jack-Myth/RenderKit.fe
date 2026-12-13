@@ -158,7 +158,7 @@ def CheckHarbor(app: rk.Application) {
 def main() {
     var backend = "d3d11";
     if (os.Args().Length > 0) { backend = os.Args()[0]; }
-    var app = rk.Application(320,240,"Scene tests",backend);
+    var app = rk.Application(320,240,"Scene tests",backend,"src/shaders",true);
     try {
         var rt = render.RenderTarget.Create(app.Device,256,256);
         CheckShadows(app,rt);

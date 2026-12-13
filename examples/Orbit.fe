@@ -44,7 +44,11 @@ def Build(scene: rk.Scene, device: render.Device, orbit: rk.Group) {
 
 def main() {
     var args = os.Args();
-    var app = rk.Application(1200,760,"RenderKit  |  Orbit     •     LMB orbit    RMB pan    Wheel zoom","d3d11");
+    var capture = args.Length>0 && args[0]=="capture";
+    if (capture && args.Length<2) { throw Error("capture requires an output path"); }
+    var backend = "d3d11";
+    if (capture && args.Length>2) { backend = args[2]; }
+    var app = rk.Application(1200,760,"RenderKit  |  Orbit     •     LMB orbit    RMB pan    Wheel zoom",backend,"src/shaders",capture);
     try {
         var scene = rk.Scene();
         var sun = rk.DirectionalLight();
@@ -58,7 +62,6 @@ def main() {
         var orbit = rk.Group();
         var gas = Build(scene,app.Device,orbit);
         var seconds = 0;
-        var capture = args.Length == 2 && args[0] == "capture";
         while (capture || app.Poll(controls)) {
             seconds += app.DeltaTime;
             orbit.Rotation = math.Vec3.Create(0,seconds*0.28,0);

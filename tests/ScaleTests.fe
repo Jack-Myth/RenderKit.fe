@@ -195,7 +195,7 @@ def CheckAssets(app: rk.Application, rt: render.RenderTarget) {
 def main() {
     var backend = "d3d11";
     if (os.Args().Length>0) { backend = os.Args()[0]; }
-    var app = rk.Application(320,240,"RenderKit scale",backend);
+    var app = rk.Application(320,240,"RenderKit scale",backend,"src/shaders",true);
     try {
         var rt = render.RenderTarget.Create(app.Device,256,256);
         CheckCache(app,rt);

@@ -307,7 +307,7 @@ def CheckLimits(app: rk.Application, rt: render.RenderTarget) {
 def main() {
     var backend = "d3d11";
     if (os.Args().Length>0) { backend = os.Args()[0]; }
-    var app = rk.Application(320,240,"Punctual lights",backend);
+    var app = rk.Application(320,240,"Punctual lights",backend,"src/shaders",true);
     try {
         var rt = render.RenderTarget.Create(app.Device,256,256);
         CheckImport(app,rt);

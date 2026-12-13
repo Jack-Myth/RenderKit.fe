@@ -82,15 +82,18 @@ def Populate(scene: rk.Scene, d: render.Device, samples: Array<rk.StandardMateri
 
 def main() {
     var args = os.Args();
-    var app = rk.Application(1200,760,"RenderKit   /   Studio     B  Bloom     E  Environment     R  Roughness     M  Metalness","d3d11");
+    var capture = args.Length>0 && args[0]=="capture";
+    if (capture && args.Length<2) { throw Error("capture requires an output path"); }
+    var backend = "d3d11";
+    if (capture && args.Length>2) { backend = args[2]; }
+    var app = rk.Application(1200,760,"RenderKit   /   Studio     B  Bloom     E  Environment     R  Roughness     M  Metalness",backend,"src/shaders",capture);
     try {
         var scene = rk.Scene();
         var sun = rk.DirectionalLight();
         sun.Direction = math.Vec3.Create(0.55,-0.85,-0.65);
         scene.Add(sun);
-        scene.Hdr = true;
-        scene.Bloom = 0.52;
-        scene.BloomThreshold = 1.3;
+        var bloom = scene.Post.Add(rk.Bloom(0.52,1.3));
+        scene.Post.Add(rk.ToneMapping());
         sun.Intensity = 1.7;
         var path = "examples/Studio.hdr";
         if (args.Length > 0 && args[0] != "capture") { path = args[0]; }
@@ -103,9 +106,8 @@ def main() {
         controls.MaxDistance = 16;
         var samples: Array<rk.StandardMaterial> = [];
         Populate(scene,app.Device,samples);
-        var capture = args.Length == 2 && args[0] == "capture";
         while (capture || app.Poll(controls)) {
-            if (app.WasPressed("B")) { scene.Bloom = 0.52-scene.Bloom; }
+            if (app.WasPressed("B")) { bloom.Enabled = !bloom.Enabled; }
             if (app.WasPressed("E")) { scene.EnvironmentIntensity = 1-scene.EnvironmentIntensity; }
             if (app.WasPressed("R")) { samples[1].Roughness = 1-samples[1].Roughness; }
             if (app.WasPressed("M")) { samples[1].Metalness = 1-samples[1].Metalness; }

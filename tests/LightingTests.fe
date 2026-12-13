@@ -28,22 +28,22 @@ def CheckBloom(app: rk.Application, scene: rk.Scene, target: render.RenderTarget
     var dot = rk.Mesh(rk.PlaneGeometry(0.24,0.24),lamp);
     scene.Add(dot);
     var off = Capture(app,scene,target);
-    scene.Bloom = 0.8;
+    scene.Post.Passes[0].Enabled = true;
     var on = Capture(app,scene,target);
     Check(off.GetPixel(64,64)[0] > 245 && off.GetPixel(76,64)[0] == 0,"emitter footprint");
     Check(on.GetPixel(76,64)[0] > 20, "bloom spreads to neighboring pixels");
     Check(on.GetPixel(1,64)[0] < 4, "no bloom at distant border");
-    scene.BloomThreshold = 20;
+    scene.Post.Passes[0].Threshold = 20;
     var high = Capture(app,scene,target);
     Check(high.GetPixel(76,64)[0] == 0,"threshold rejects dimmer source");
-    scene.BloomThreshold = 1;
+    scene.Post.Passes[0].Threshold = 1;
     var odd = render.RenderTarget.Create(app.Device,83,47);
     Check(Capture(app,scene,odd).GetPixel(41,23)[0] > 240,"resized HDR targets");
     odd.Dispose();
-    scene.Bloom = 0;
-    scene.Exposure = 0.01;
+    scene.Post.Passes[0].Enabled = false;
+    scene.Post.Passes[1].Exposure = 0.01;
     Check(Capture(app,scene,target).GetPixel(64,64)[0] < 145,"exposure before tone map");
-    scene.Exposure = 1;
+    scene.Post.Passes[1].Exposure = 1;
     scene.Remove(dot);
 }
 
@@ -107,7 +107,7 @@ def CheckLighting(app: rk.Application, scene: rk.Scene, target: render.RenderTar
     bytes.Set(bytes.Length-2,0);
     bytes.Set(bytes.Length-1,132);
     scene.Environment = render.Texture.DecodeHdr(app.Device,bytes);
-    scene.Exposure = 0.125;
+    scene.Post.Passes[1].Exposure = 0.125;
     var plane = rk.Mesh(rk.PlaneGeometry(),rk.StandardMaterial(1,1,1,1,0.055));
     scene.Add(plane);
     var p = Capture(app,scene,target).GetPixel(64,64);
@@ -118,19 +118,21 @@ def CheckLighting(app: rk.Application, scene: rk.Scene, target: render.RenderTar
 def main() {
     var backend = "d3d11";
     if (os.Args().Length > 0) { backend = os.Args()[0]; }
-    var app = rk.Application(256,160,"RenderKit HDR tests",backend);
+    var app = rk.Application(256,160,"RenderKit HDR tests",backend,"src/shaders",true);
     try {
         var target = render.RenderTarget.Create(app.Device,128,128);
         var scene = rk.Scene();
         scene.Background = [0,0,0,1];
-        scene.Hdr = true;
+        var glow = scene.Post.Add(rk.Bloom(0.8));
+        glow.Enabled = false;
+        scene.Post.Add(rk.ToneMapping());
         if (backend == "d3d11" || backend == "d3d12") {
             CheckBloom(app,scene,target);
             CheckNormalMap(app,scene,target);
             CheckLighting(app,scene,target);
         } else {
             scene.Environment = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
-            scene.Bloom = 0.8;
+            scene.Post.Passes[0].Enabled = true;
             scene.Add(rk.Mesh(rk.BoxGeometry(),rk.StandardMaterial()));
             Draw(app,scene,target);
         }

@@ -1,0 +1,292 @@
+import rk from "../src/RenderKit";
+import math;
+import render;
+import stdio;
+import os;
+
+def Check(ok: bool, why: string) {
+    if (!ok) { throw Error(why); }
+}
+
+def Capture(app: rk.Application, scene: rk.Scene, camera: rk.OrthographicCamera, rt: render.RenderTarget): render.Image {
+    app.Device.BeginFrame();
+    try { app.Graphics.Render(scene,camera,rt); }
+    finally { app.Device.EndFrame(); }
+    if (app.Device.GetBackend()=="noop") { return null; }
+    return rt.ReadImage();
+}
+
+def CheckChain(app: rk.Application, rt: render.RenderTarget) {
+    var scene = rk.Scene();
+    var c = rk.OrthographicCamera(4,1,9);
+    var surface = rk.Material(1,1,1);
+    surface.Unlit = true;
+    var mesh = rk.Mesh(rk.PlaneGeometry(1,1),surface);
+    scene.Add(mesh);
+    scene.Background = [0,0,0,1];
+    scene.Post.Output = "depth";
+    var depth = Capture(app,scene,c,rt);
+    if (depth!=null) {
+        Check(math.Abs(depth.GetPixel(64,64)[0]-128)<=1 && depth.GetPixel(0,0)[0]==0,"orthographic linear depth");
+    }
+    scene.Post.Output = "normals";
+    var normals = Capture(app,scene,c,rt);
+    if (normals!=null) {
+        var n = normals.GetPixel(64,64);
+        Check(n[2]>250 && math.Abs(n[0]-128)<=1,"view normals");
+    }
+    c.OrthoHeight = 0;
+    scene.Post.Output = "depth";
+    mesh.Position = math.Vec3.UnitZ();
+    var perspective = Capture(app,scene,c,rt);
+    if (perspective!=null) { Check(math.Abs(perspective.GetPixel(64,64)[0]-96)<=1,"perspective linear depth"); }
+    c.OrthoHeight = 4;
+    scene.Post.Output = "motion";
+    Capture(app,scene,c,rt);
+    mesh.Position = math.Vec3.Create(0.25,0,1);
+    var motion = Capture(app,scene,c,rt);
+    if (motion!=null) { Check(math.Abs(motion.GetPixel(72,64)[0]-143)<=2,"rigid object motion"); }
+    scene.Post.Output = "color";
+    var taa = scene.Post.Add(rk.TAA());
+    scene.Post.Add(rk.SSAO());
+    scene.Post.Add(rk.DepthOfField());
+    scene.Post.Add(rk.Bloom());
+    scene.Post.Add(rk.ToneMapping());
+    scene.Post.Add(rk.ColorGrade());
+    scene.Post.Add(rk.FXAA());
+    Capture(app,scene,c,rt);
+    Check(!app.Graphics.HasHistory(),"initial temporal frame");
+    Capture(app,scene,c,rt);
+    Check(app.Graphics.HasHistory(),"second temporal frame");
+    scene.Post.ResetHistory();
+    Capture(app,scene,c,rt);
+    Check(!app.Graphics.HasHistory(),"explicit reset");
+    scene.Post.Scale = 0.5;
+    Capture(app,scene,c,rt);
+    Check(!app.Graphics.HasHistory() && app.Graphics.NormalDepthTexture().Width==64,"internal scale resets history");
+    scene.Post.Move(1,2);
+    scene.Post.Remove(taa);
+    Capture(app,scene,c,rt);
+    Check(app.Graphics.MotionTexture()==null,"removed motion buffers");
+    scene.Post.Enabled = false;
+    Capture(app,scene,c,rt);
+    Check(app.Graphics.NormalDepthTexture()==null && app.Graphics.GeometryDrawCalls==0,"disabled chain");
+    mesh.Geometry.Dispose();
+}
+
+def CheckEdges(app: rk.Application, rt: render.RenderTarget, compare: bool) {
+    var scene = rk.Scene();
+    scene.Background = [0,0,0,1];
+    var c = rk.OrthographicCamera(4);
+    var material = rk.Material();
+    material.Unlit = true;
+    var box = rk.Mesh(rk.PlaneGeometry(3.2,1),material);
+    box.Rotation = math.Vec3.Create(0,0,0.33);
+    scene.Add(box);
+    var fx = scene.Post.Add(rk.FXAA());
+    fx.Enabled = false;
+    var before = Capture(app,scene,c,rt);
+    fx.Enabled = true;
+    var after = Capture(app,scene,c,rt);
+    if (after!=null) {
+        var softened = 0;
+        for (var x=28; x<100; x+=1) {
+            for (var y=30; y<67; y+=1) {
+                var v = after.GetPixel(x,y)[0];
+                if (v>10 && v<245) { softened += 1; }
+                var a = before.GetPixel(x,y)[0];
+                Check(a==0 || a==255,"unfiltered edge");
+            }
+        }
+        Check(softened>40 && after.GetPixel(64,64)[0]==255 && after.GetPixel(8,8)[0]==0,"FXAA smooths only edges");
+        if (compare) {
+            var pair = render.Image.Create(260,128);
+            pair.Clear(50,50,50);
+            pair.Blit(before,0,0);
+            pair.Blit(after,132,0);
+            pair.SavePng("tests/FXAA.png");
+        }
+    }
+    box.Geometry.Dispose();
+}
+
+def CheckColor(app: rk.Application, rt: render.RenderTarget) {
+    var scene = rk.Scene();
+    var c = rk.OrthographicCamera(4);
+    var surface = rk.Material(0.5,0.5,0.5);
+    surface.Unlit = true;
+    var panel = rk.Mesh(rk.PlaneGeometry(4,4),surface);
+    scene.Add(panel);
+    var grade = scene.Post.Add(rk.ColorGrade());
+    scene.Post.Add(rk.FXAA());
+    var base = Capture(app,scene,c,rt);
+    if (base!=null) {
+        Check(math.Abs(base.GetPixel(64,64)[0]-128)<2,"sRGB round trip exactly once");
+        scene.Post.Output = "linear";
+        var raw = Capture(app,scene,c,rt).GetPixel(64,64);
+        Check(math.Abs(raw[0]-55)<2,"linear output bypasses transfer function");
+        scene.Post.Output = "color";
+        grade.WhiteBalance = math.Vec3.Create(2,1,0.5);
+        grade.Contrast = 1.3;
+        var warm = Capture(app,scene,c,rt).GetPixel(64,64);
+        Check(warm[0]>warm[1]+35 && warm[1]>warm[2]+30,"white balance and contrast");
+        grade.WhiteBalance = math.Vec3.One();
+        grade.Contrast = 1;
+        grade.Exposure = 0.5;
+        var darker = Capture(app,scene,c,rt).GetPixel(64,64);
+        Check(darker[0]>85 && darker[0]<99,"linear exposure");
+        var lut = render.Image.Create(4,2);
+        lut.Clear(255,0,0);
+        for (var y=0; y<2; y+=1) {
+            lut.SetPixel(2,y,0,0,255);
+            lut.SetPixel(3,y,0,0,255);
+        }
+        grade.Lut = render.Texture.CreateFromImage(app.Device,lut);
+        var mapped = Capture(app,scene,c,rt).GetPixel(64,64);
+        Check(mapped[0]>235 && mapped[1]==0 && mapped[2]>85 && mapped[2]<99,"LUT slice interpolation");
+        grade.Lut.Dispose();
+        grade.Lut = null;
+        scene.Post.Add(rk.ToneMapping());
+        var first = Capture(app,scene,c,rt).GetPixel(64,64);
+        scene.Post.Move(0,2);
+        var last = Capture(app,scene,c,rt).GetPixel(64,64);
+        Check(math.Abs(first[0]-last[0])>6,"effects obey chain order");
+    }
+    panel.Geometry.Dispose();
+}
+
+def CheckAO(app: rk.Application, rt: render.RenderTarget) {
+    var scene = rk.Scene();
+    var c = rk.OrthographicCamera(4);
+    var surface = rk.Material();
+    surface.Unlit = true;
+    var wall = rk.Mesh(rk.PlaneGeometry(3,3),surface);
+    var box = rk.Mesh(rk.BoxGeometry(1,1,0.4),surface);
+    box.Position = math.Vec3.Create(0,0,0.2);
+    scene.Add(wall);
+    scene.Add(box);
+    scene.Background = [0.25,0.25,0.25,1];
+    var ao = scene.Post.Add(rk.SSAO(0.9,1.5));
+    var result = Capture(app,scene,c,rt);
+    if (result!=null) {
+        Check(result.GetPixel(81,64)[0]<230 && result.GetPixel(106,64)[0]>249,"contact occlusion");
+        Check(result.GetPixel(79,64)[0]>250 && math.Abs(result.GetPixel(112,64)[0]-137)<2,"bilateral silhouette and sky");
+        ao.Enabled = false;
+        Check(Capture(app,scene,c,rt).GetPixel(81,64)[0]>250,"disabled occlusion");
+    }
+    box.Geometry.Dispose();
+    wall.Geometry.Dispose();
+}
+
+def CheckFocus(app: rk.Application, rt: render.RenderTarget) {
+    var scene = rk.Scene();
+    var c = rk.OrthographicCamera(4,0.1,12);
+    scene.Background = [0,0,0,1];
+    var surface = rk.Material();
+    surface.Unlit = true;
+    var shape = rk.PlaneGeometry(0.12,2);
+    for (var i=-1; i<=1; i+=1) {
+        var bar = rk.Mesh(shape,surface);
+        bar.Position = math.Vec3.Create(i,0,-3*i);
+        scene.Add(bar);
+    }
+    var lens = scene.Post.Add(rk.DepthOfField(5,200,1));
+    var result = Capture(app,scene,c,rt);
+    if (result!=null) {
+        Check(result.GetPixel(64,64)[0]>250 && result.GetPixel(32,64)[0]<210 &&
+              result.GetPixel(96,64)[0]<210,"near, focus and far circles of confusion");
+        lens.NearBlur = 0;
+        Check(Capture(app,scene,c,rt).GetPixel(32,64)[0]>250,"disable near blur");
+        lens.FarBlur = 0;
+        Check(Capture(app,scene,c,rt).GetPixel(96,64)[0]>250,"disable far blur");
+    }
+    shape.Dispose();
+}
+
+def CheckMotion(app: rk.Application, rt: render.RenderTarget) {
+    var model = rk.LoadGltf(app.Device,"tests/Rig.gltf");
+    model.Child(2).Visible = false;
+    var scene = rk.Scene();
+    scene.Background = [0,0,0,1];
+    var c = rk.OrthographicCamera(4);
+    scene.Add(model);
+    model.Mixer.Play(model.Animations[0],false);
+    scene.Post.Output = "motion";
+    Capture(app,scene,c,rt);
+    model.Mixer.Seek(1);
+    var skin = Capture(app,scene,c,rt);
+    model.Mixer.Seek(2);
+    var morph = Capture(app,scene,c,rt);
+    if (skin!=null) {
+        Check(math.Abs(skin.GetPixel(64,64)[0]-191)<4,"previous skin palette");
+        Check(math.Abs(morph.GetPixel(64,32)[1]-64)<4,"previous morph weights");
+    }
+    scene.Post.Output = "color";
+    scene.Post.Add(rk.TAA());
+    model.Mixer.Seek(0);
+    Capture(app,scene,c,rt);
+    model.Mixer.Seek(2);
+    var moved = Capture(app,scene,c,rt);
+    if (moved!=null) {
+        Check(moved.GetPixel(32,64)[1]==0 && moved.GetPixel(64,32)[1]>245,"no trails behind animated mesh");
+    }
+    var second = rk.OrthographicCamera(4);
+    Capture(app,scene,second,rt);
+    Check(!app.Graphics.HasHistory(),"camera switch");
+    second.Position = math.Vec3.Create(10,0,5);
+    second.Target = math.Vec3.Create(10,0,0);
+    Capture(app,scene,second,rt);
+    Check(!app.Graphics.HasHistory(),"abrupt cut");
+    model.Dispose();
+    scene.Post.Output = "motion";
+    var batch = rk.InstancedMesh(rk.BoxGeometry(0.5,0.5,0.5),rk.Material(),2);
+    scene.Add(batch);
+    Capture(app,scene,c,rt);
+    batch.SetMatrixAt(0,math.Mat4.Translate(math.Vec3.UnitX()));
+    var velocities = Capture(app,scene,c,rt);
+    if (velocities!=null) {
+        Check(math.Abs(velocities.GetPixel(96,64)[0]-191)<3 && math.Abs(velocities.GetPixel(64,64)[0]-128)<2,"per-instance velocity");
+    }
+    batch.Geometry.Dispose();
+}
+
+def CheckHistory(app: rk.Application, rt: render.RenderTarget) {
+    // Alternating one-pixel stripes keep both extrema in the clamping neighborhood.
+    var scene = rk.Scene();
+    var camera = rk.OrthographicCamera(4);
+    scene.Post.Add(rk.TAA());
+    var shader = rk.FragmentMaterial(app.Device,
+        "float4 u_phase; float4 main(float4 p:SV_POSITION):SV_TARGET { "+
+        "float v=fmod(floor(p.x)+u_phase.x,2); return float4(v,v,v,1); }");
+    var card = rk.Mesh(rk.PlaneGeometry(3,3),shader);
+    scene.Add(card);
+    shader.SetVec4("u_phase",1);
+    Capture(app,scene,camera,rt);
+    shader.SetVec4("u_phase",0);
+    var mixed = Capture(app,scene,camera,rt);
+    scene.Post.ResetHistory();
+    var reset = Capture(app,scene,camera,rt);
+    if (mixed!=null) {
+        var pixel = mixed.GetPixel(64,64)[0];
+        Check(pixel>80 && pixel<250 && reset.GetPixel(64,64)[0]<5,"TAA reprojects and clears history");
+    }
+    card.Geometry.Dispose();
+}
+
+def main() {
+    var backend = "d3d11";
+    if (os.Args().Length>0) { backend = os.Args()[0]; }
+    var app = rk.Application(240,160,"Post processing",backend,"src/shaders",true);
+    try {
+        var target = render.RenderTarget.Create(app.Device,128,128);
+        CheckChain(app,target);
+        CheckEdges(app,target,os.Args().Length>1 && os.Args()[1]=="compare");
+        CheckColor(app,target);
+        CheckAO(app,target);
+        CheckFocus(app,target);
+        CheckMotion(app,target);
+        CheckHistory(app,target);
+        target.Dispose();
+    } finally { app.Close(); }
+    stdio.Console.PrintLine("Post tests passed ("+backend+")");
+}

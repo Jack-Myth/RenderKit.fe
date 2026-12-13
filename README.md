@@ -1,6 +1,6 @@
 # RenderKit.fe
 
-用 Feather 编写的 3D 场景库。包含透视与正交相机、轨道控制器、层级变换、共享网格、glTF 2.0 场景、骨骼蒙皮与形变动画、多光源与实时阴影、自定义 HLSL 材质、金属度与粗糙度 PBR、HDR 环境光照和 Bloom。
+用 Feather 编写的 3D 场景库。包含透视与正交相机、轨道控制器、层级变换、共享网格、glTF 2.0 场景、骨骼蒙皮与形变动画、多光源与实时阴影、自定义 HLSL 材质、金属度与粗糙度 PBR、HDR 环境光照和可排序的后处理链。
 
 [后续开发清单与验收条件](TODO.md)
 
@@ -31,7 +31,7 @@
 
 Windows 上双击 `Valley.cmd` 查看实例山谷，双击 `Night.cmd` 查看夜港，双击 `Koi.cmd` 查看锦鲤，双击 `Harbor.cmd` 打开灯塔小岛，双击 `Studio.cmd` 启动材质展示，或双击 `Run.cmd` 启动 Orbit。左键拖动旋转视角，右键拖动平移，滚轮缩放，Esc 退出。启动器优先用环境变量 `FEATHER_EXE` 指向的可执行文件，其次使用相邻 ProjectFeather 的 `build/arch-test/feather.exe`，最后尝试 PATH 中的 `feather.exe`。
 
-需要支持 `object` 字段和构造调用初始化、包含 `render.Mesh.PackVertices`、`render.GltfDocument.GetAccessor`、`json.GetOrDefault`、`Device.SetTransform`、`Device.GetCapabilities`、`Device.GetStats`、`Device.DrawInstanced` 及实例语义支持、`Shader.CreateHlsl`、`RenderTarget.ReadImage`、`RenderTarget.CreateDepth`、`Texture.CreateCube`、`RenderTarget.CreateCubeFace`、`Texture.LoadHdr` 和 `Texture.DecodeHdr` 的新版 Feather。请保持 feather.exe、modules 中的原生模块和声明来自同一次构建。以下 PowerShell 命令以 RenderKit.fe 仓库为工作目录。
+需要支持 `object` 字段和构造调用初始化、包含 `render.Mesh.PackVertices`、`render.GltfDocument.GetAccessor`、`json.GetOrDefault`、`Device.SetTransform`、`window.Create` 的 `Hidden` 选项、`Device.GetCapabilities`、`Device.GetStats`、`Device.DrawInstanced` 及实例语义支持、`Shader.CreateHlsl`、`RenderTarget.ReadImage`、`RenderTarget.CreateDepth`、`Texture.CreateCube`、`RenderTarget.CreateCubeFace`、`Texture.LoadHdr` 和 `Texture.DecodeHdr` 的新版 Feather。请保持 feather.exe、modules 中的原生模块和声明来自同一次构建。以下 PowerShell 命令以 RenderKit.fe 仓库为工作目录。
 
 ```powershell
 $fe = '..\..\ProjectFeather\build\arch-test\feather.exe'
@@ -177,9 +177,8 @@ mixer.CrossFade(turn,0.35,true,layer);
 scene.Environment = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
 scene.EnvironmentIntensity = 1;
 scene.EnvironmentRotation = 0;
-scene.Exposure = 1;
-scene.Bloom = 0.52;
-scene.BloomThreshold = 1.3;
+scene.Post.Add(rk.Bloom(0.52,1.3));
+scene.Post.Add(rk.ToneMapping(1));
 var brass = rk.StandardMaterial(1,0.72,0.36,1,0.19);
 scene.Add(rk.Mesh(rk.SphereGeometry(),brass));
 ```
@@ -188,8 +187,52 @@ scene.Add(rk.Mesh(rk.SphereGeometry(),brass));
 - `OrmMap` 使用线性数据，R 是环境遮蔽，G 和 B 分别乘以粗糙度和金属度。NormalMap 是切线空间法线，NormalScale 缩放 XY，着色器优先采用模型切线，缺失时根据世界位置和 UV 的屏幕导数重建。两者都可省略。
 - `scene.Environment` 接受线性 RGBA16F 经纬度全景。可用 `Texture.LoadHdr` 或 `Texture.DecodeHdr` 读取 Radiance RGBE（-Y +X），不支持 EXR。EnvironmentRotation 的单位为弧度。环境只参与光照，背景由场景单独绘制。
 - [Environment.hlsl](src/shaders/Environment.hlsl) 在 GPU 端为一张全景生成六档粗糙度反射、漫反射和 BRDF 查找表。首次渲染与更换全景会触发预处理，旋转和强度变化复用缓存。若原地修改同一张纹理，调用 `app.Graphics.InvalidateEnvironment()` 让下一帧重新处理。
-- `scene.Hdr = true`、启用环境、Bloom 大于零或非默认 Exposure 均开启浮点中间缓冲。自定义着色器在此模式下应输出线性 RGB。BloomThreshold 在线性空间提取亮部，Bloom 控制叠加强度，Exposure 为色调映射前的线性倍数。最后使用 ACES 近似曲线并转换到 sRGB。HDR 关闭时直接输出到目标。
 - 用 `.\Studio.cmd "D:\lighting\my.hdr"` 试用自己的全景。示例全景由 [BakeStudio.fe](examples/BakeStudio.fe) 生成，执行 `& $fe run examples/BakeStudio.fe` 可重新生成该文件。
+
+## 后处理
+
+运行 `.\Valley.cmd lens` 可以查看山谷近景。按 F 在全景和近景间切换，D 轮换彩色画面、线性深度、视空间法线和运动矢量，T 切换时间抗锯齿。近景在 TAA 关闭时启用 FXAA。A 暂停水纹，S 切换投影。
+
+![山谷近景](examples/Lens.png)
+
+每个场景都有独立的 `scene.Post`。按添加顺序执行，返回的效果对象可在运行时修改。下面的配置适用于包含不透明网格的微缩场景。
+
+```feather
+var pipe = scene.Post;
+var ao = pipe.Add(rk.SSAO(0.5,1.2));
+var taa = pipe.Add(rk.TAA(0.9));
+var lens = pipe.Add(rk.DepthOfField(5,85,2));
+pipe.Add(rk.Bloom(0.35,1.2));
+var grade = pipe.Add(rk.ColorGrade());
+grade.WhiteBalance = math.Vec3.Create(1.04,1,0.95);
+grade.Contrast = 1.05;
+pipe.Add(rk.ToneMapping(1));
+pipe.Move(1,0);
+lens.Enabled = false;
+pipe.Scale = 0.85;
+```
+
+- `Move(fromIndex,toIndex)` 使用从 0 开始的索引。`Remove(effect)` 移除效果。`Enabled` 控制整个处理链或单个效果。`Scale` 设置主场景和后处理的内部分辨率比例，取值大于 0 且不超过 4，目标尺寸保持不变。
+- 默认空链直接渲染。加入效果、设置缩放或指定调试输出时，场景写入线性 RGBA16F。此时自定义片元着色器也应输出线性值。`Output = "color"` 在最后一步转换到 sRGB。`Output = "linear"` 保留处理后的线性值，若要保留超过 1 的亮度，请传入浮点离屏目标，且不要加入色调映射。关闭整条链恢复直接绘制。
+- `Output` 还支持 `"depth"`、`"normals"` 和 `"motion"`。调试输出跳过颜色效果。深度按相机 Near 和 Far 归一化，法线从 −1 至 1 映射至 0 至 1，运动矢量的零值映射到红绿通道的 0.5。
+
+| 效果 | 参数与行为 |
+| --- | --- |
+| `rk.SSAO(radius,strength)` | Radius 用世界单位，Bias 为法线方向判定偏移。按视空间位置采样，结合深度和法线做双边滤波。 |
+| `rk.FXAA()` | 亮度边缘检测和沿边采样。Strength 控制结果混合比例，常放在色调映射之后。 |
+| `rk.TAA(strength)` | 8 帧抖动序列、速度重投影、深度剔除和邻域钳制。Strength 控制历史权重。 |
+| `rk.DepthOfField(focus,focalLength,fStop)` | Focus 用米，FocalLength 用毫米，FStop 是光圈值。按 24 mm 成像高度估算弥散半径，NearBlur 和 FarBlur 分别限制前景和背景模糊的最大像素半径。 |
+| `rk.Bloom(strength,threshold)` | 在线性空间按 Threshold 提取高光，叠加三档降采样模糊。 |
+| `rk.ColorGrade()` | Exposure 是亮度倍数，WhiteBalance 是线性 RGB 增益，Contrast 围绕 0.18 调整。Lut 接受一张宽 N²、高 N 的线性二维纹理，按蓝色切片横排，每片横轴为红色，纵轴为绿色，建议使用线性过滤。Strength 控制 LUT 混合比例。 |
+| `rk.ToneMapping(exposure)` | 先乘曝光倍数，再应用 ACES 近似曲线。每条链最多同时启用一个色调映射和一个 TAA。 |
+
+[FXAA 对照图](tests/FXAA.png) 左侧为原始斜边，右侧为抗锯齿结果。执行 `& $fe run tests/PostTests.fe -- d3d11 compare` 可重新生成。
+
+### 几何数据和时序限制
+
+- 启用 SSAO、景深、TAA 或相应调试模式时，`app.Graphics.NormalDepthTexture()` 返回当前内部纹理。RGB 存视空间几何法线，A 存线性视深度，背景深度为 0。运动模式和 TAA 另有 `MotionTexture()`，RG 存当前 UV 减上一帧 UV，B 为上一帧预期深度，A 为有效标志。未生成时返回 null。两张纹理由渲染器持有，调用方无需释放，不要跨帧保存。
+- 几何阶段使用默认顶点路径，覆盖静态网格、蒙皮、形变、实例变换和 MASK 裁剪。BLEND 不写入几何数据。自定义顶点位移、片元裁剪和法线贴图不会自动同步到这些缓冲区。可用 `GeometryDrawCalls` 查看额外绘制次数。
+- 一个 Renderer 保留一个连续视图的历史。切换相机、目标、分辨率、投影或处理链，以及大幅跳转时会重置。交替渲染多个视图不会沿用前一个视图的历史。剪辑、传送或同一相机瞬间换景时可主动调用 `scene.Post.ResetHistory()`。透明叠层和快速运动边缘仍可能出现时序残影。
 
 ## 第一个场景
 
@@ -303,6 +346,12 @@ scene.Add(second);
 
 ## 验证
 
+测试、性能基准、Hello 的 smoke 和示例的 capture 模式默认创建隐藏窗口。直接运行交互示例仍会打开窗口。隐藏窗口仍使用真实 GPU 和桌面图形环境，测试期间会占用 GPU 资源。请同步更新 ProjectFeather 的 window 模块，旧版本可能忽略 Hidden 选项。
+
+```feather
+var app = rk.Application(320,240,"Offscreen","d3d11","src/shaders",true);
+```
+
 [Test.ps1](Test.ps1) 自动查找 `tests/*Tests.fe`。默认依次运行 D3D11、D3D12 和 noop。GPU 测试读回离屏画面，noop 只检查逻辑和资源创建。无显示环境可单独选 noop，脚本会临时设置 SDL 虚拟视频驱动。
 
 ```powershell
@@ -314,6 +363,7 @@ scene.Add(second);
 - [RenderKitTests.fe](tests/RenderKitTests.fe) 检查几何、层级、相机、模型矩阵和自定义 HLSL。
 - [ScaleTests.fe](tests/ScaleTests.fe) 检查矩阵复用、主视图与投影裁剪、形变边界、LOD 滞回、实例颜色与投影、共享资源和 12 轮加载释放。
 - [LightingTests.fe](tests/LightingTests.fe) 检查金属度、粗糙度、环境旋转、法线、遮蔽、曝光、Bloom 阈值和尺寸变化。
+- [PostTests.fe](tests/PostTests.fe) 覆盖缩放与顺序、前后景模糊、色彩转换、LUT、SSAO 遮挡、FXAA 边缘、运动矢量、TAA 历史混合与切镜。
 - [PunctualTests.fe](tests/PunctualTests.fe) 检查灯光导入、锥角、衰减、阴影预算、六面投影、级联交界和相机微移。用 Blender 5.3.1 在独立后台进程执行 `blender --background --factory-startup --python tests/ExportLights.py` 可重新生成 [Punctual.gltf](tests/Punctual.gltf)。
 - [SceneTests.fe](tests/SceneTests.fe) 检查多场景选择、相机、共享网格和材质、GLB 内嵌图片、透明排序、镂空投影、遮挡物移动和软阴影边缘。
 - [AnimationTests.fe](tests/AnimationTests.fe) 检查独立混合器、三种插值、倒放与循环、连续交叉淡入淡出、分层权重、手写轨道，以及两个 Direct3D 后端上的帆船位移和首尾像素。

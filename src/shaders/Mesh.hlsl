@@ -26,6 +26,25 @@ float4x4 bone(float id) {
 }
 #endif
 
+#ifdef RK_MOTION
+float4x4 u_rkOldMVP;
+float4 u_rkOldDepth;
+float4 u_rkOldWeights[8];
+#ifdef RK_SKIN
+Texture2D oldPalette : register(t9);
+SamplerState s_rkOldBones : register(s9);
+float4x4 oldBone(float id) {
+    float y = (id+0.5)/u_rkDeform.z;
+    // A row of four RGBA texels stores the columns of a mesh-local joint matrix.
+    return transpose(float4x4(
+        oldPalette.SampleLevel(s_rkOldBones,float2(0.125,y),0),
+        oldPalette.SampleLevel(s_rkOldBones,float2(0.375,y),0),
+        oldPalette.SampleLevel(s_rkOldBones,float2(0.625,y),0),
+        oldPalette.SampleLevel(s_rkOldBones,float2(0.875,y),0)));
+}
+#endif
+#endif
+
 struct Vertex {
     float4 pos : SV_POSITION;
     float4 uv : TEXCOORD0;
@@ -35,6 +54,10 @@ struct Vertex {
     float4 tangent : TEXCOORD3;
 #ifdef RK_INSTANCE
     nointerpolation float orientation : TEXCOORD4;
+#endif
+#ifdef RK_MOTION
+    float4 prior : TEXCOORD5;
+    float oldDepth : TEXCOORD6;
 #endif
 };
 
@@ -47,7 +70,26 @@ Vertex main(float3 p:POSITION, float3 n:NORMAL, float2 uv:TEXCOORD0, float2 uv1:
             float4 c0:TEXCOORD31, float4 c1:TEXCOORD30, float4 c2:TEXCOORD29,
             float4 c3:TEXCOORD28, float4 tint:TEXCOORD27,
 #endif
+#if defined(RK_MOTION) && defined(RK_INSTANCE)
+            float4 p0:TEXCOORD26, float4 p1:TEXCOORD25, float4 p2:TEXCOORD24, float4 p3:TEXCOORD23,
+#endif
             uint id:SV_VertexID) {
+#ifdef RK_MOTION
+    float3 old = p;
+    [loop] for (uint j=0; j<(uint)u_rkDeform.x; ++j) {
+        old += u_rkOldWeights[j/4][j%4]*deltaAt(3*(j*(uint)u_rkDeform.y+id));
+    }
+#ifdef RK_SKIN
+    if (u_rkDeform.z>0) {
+        float4x4 priorSkin = oldBone(ids.x)*weights.x + oldBone(ids.y)*weights.y +
+                             oldBone(ids.z)*weights.z + oldBone(ids.w)*weights.w;
+        old = mul(priorSkin,float4(old,1)).xyz;
+    }
+#endif
+#ifdef RK_INSTANCE
+    old = p0.xyz*old.x+p1.xyz*old.y+p2.xyz*old.z+p3.xyz;
+#endif
+#endif
     [loop] for (uint i=0; i<(uint)u_rkDeform.x; ++i) {
         float weight = u_rkWeights[i/4][i%4];
         if (weight == 0) continue;
@@ -87,5 +129,9 @@ Vertex main(float3 p:POSITION, float3 n:NORMAL, float2 uv:TEXCOORD0, float2 uv1:
     o.uv = float4(uv,uv1);
     o.color = color;
     o.tangent = float4(mul((float3x3)u_model,tangent.xyz),tangent.w*sign(determinant((float3x3)u_model)));
+#ifdef RK_MOTION
+    o.prior = mul(u_rkOldMVP,float4(old,1));
+    o.oldDepth = dot(u_rkOldDepth,float4(old,1));
+#endif
     return o;
 }

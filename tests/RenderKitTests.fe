@@ -78,7 +78,7 @@ def CheckScene() {
 }
 
 def CheckRenderer(backend: string) {
-    var app = rk.Application(480,320,"RenderKit test",backend);
+    var app = rk.Application(480,320,"RenderKit test",backend,"src/shaders",true);
     try {
         var d = app.Device;
         var scene = rk.Scene();

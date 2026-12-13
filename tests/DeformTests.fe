@@ -45,7 +45,7 @@ def CheckClips(model: rk.GltfModel) {
 def main() {
     var backend = "d3d11";
     if (os.Args().Length>0) { backend = os.Args()[0]; }
-    var app = rk.Application(300,240,"RenderKit deformation",backend);
+    var app = rk.Application(300,240,"RenderKit deformation",backend,"src/shaders",true);
     try {
         var doc = render.GltfDocument.Load("tests/Rig.gltf");
         CheckInvalid(app.Device,doc);

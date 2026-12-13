@@ -86,14 +86,16 @@ def Toggle(fish: rk.GltfModel, layer: number, enabled: bool) {
 
 def main() {
     var args = os.Args();
+    var capture = args.Length>0 && args[0]=="capture";
+    if (capture && args.Length<2) { throw Error("capture requires an output path"); }
     var backend = "d3d11";
-    if (args.Length>2) { backend = args[2]; }
-    var app = rk.Application(1200,760,"RenderKit   /   Koi     A  Pause     S  Shadow     F  Fins     B  Bones",backend);
+    if (capture && args.Length>2) { backend = args[2]; }
+    var app = rk.Application(1200,760,"RenderKit   /   Koi     A  Pause     S  Shadow     F  Fins     B  Bones",backend,"src/shaders",capture);
     try {
         var scene = rk.Scene();
         var sun = rk.DirectionalLight();
         scene.Add(sun);
-        scene.Hdr = true;
+        scene.Post.Add(rk.ToneMapping());
         sun.Intensity = 3.4;
         sun.Direction = math.Vec3.Create(0.39,-1,-0.21);
         scene.Environment = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
@@ -132,7 +134,6 @@ def main() {
         var fins = true;
         var bones = true;
         var t = 0;
-        var capture = args.Length>=2 && args[0]=="capture";
         while (capture || app.Poll(controls)) {
             if (app.WasPressed("A")) { paused = !paused; }
             if (app.WasPressed("S")) {

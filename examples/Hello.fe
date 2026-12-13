@@ -6,7 +6,7 @@ def main() {
     var args = os.Args();
     var backend = "d3d11";
     if (args.Length > 0) { backend = args[0]; }
-    var app = rk.Application(960, 640, "RenderKit | Orbit", backend);
+    var app = rk.Application(960, 640, "RenderKit | Orbit", backend,"src/shaders",args.Length>1 && args[1]=="smoke");
     try {
         var scene = rk.Scene();
         var sun = rk.DirectionalLight();
