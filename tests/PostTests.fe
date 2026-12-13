@@ -88,16 +88,23 @@ def CheckEdges(app: rk.Application, rt: render.RenderTarget, compare: bool) {
     var before = Capture(app,scene,c,rt);
     fx.Enabled = true;
     var after = Capture(app,scene,c,rt);
+    fx.Enabled = false;
+    scene.Post.Add(rk.SMAA());
+    var morph = Capture(app,scene,c,rt);
     if (after!=null) {
+        var blended = 0;
         var softened = 0;
         for (var x=28; x<100; x+=1) {
             for (var y=30; y<67; y+=1) {
                 var v = after.GetPixel(x,y)[0];
+                var w = morph.GetPixel(x,y)[0];
+                if (w>10 && w<245) { blended += 1; }
                 if (v>10 && v<245) { softened += 1; }
                 var a = before.GetPixel(x,y)[0];
                 Check(a==0 || a==255,"unfiltered edge");
             }
         }
+        Check(blended>40 && morph.GetPixel(64,64)[0]==255 && morph.GetPixel(8,8)[0]==0,"morphological edge coverage");
         Check(softened>40 && after.GetPixel(64,64)[0]==255 && after.GetPixel(8,8)[0]==0,"FXAA smooths only edges");
         if (compare) {
             var pair = render.Image.Create(260,128);

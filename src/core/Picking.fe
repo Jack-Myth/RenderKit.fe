@@ -1,0 +1,201 @@
+import math;
+import stdio;
+import geo from "./Geometry";
+import spatial from "./Bounds";
+import cam from "./Camera";
+
+// Input coordinates are logical units. The camera's aspect comes from the
+// render surface, which may have a different resolution from the displayed rectangle.
+export class Viewport {
+    var Left: number;
+    var Top: number;
+    var Width: number;
+    var Height: number;
+    var Aspect: number;
+
+    def Viewport(width: number, height: number, left = 0, top = 0, pixelsWide = 0, pixelsHigh = 0) {
+        if (width<=0 || height<=0) { throw Error("empty picking viewport"); }
+        this.Left = left;
+        this.Top = top;
+        this.Width = width;
+        this.Height = height;
+        this.Aspect = width/height;
+        if (pixelsWide!=0 || pixelsHigh!=0) {
+            if (pixelsWide<=0 || pixelsHigh<=0) { throw Error("empty picking surface"); }
+            this.Aspect = pixelsWide/pixelsHigh;
+        }
+    }
+}
+
+export class Ray {
+    var Origin: math.Vec3;
+    var Direction: math.Vec3;
+    var Near: number;
+    var Far: number;
+    var Eye: math.Vec3;
+
+    def Ray(origin: math.Vec3, direction: math.Vec3, near = 0, far = 1e30) {
+        if (direction.Length()==0 || near<0 || near>far) { throw Error("invalid ray"); }
+        this.Origin = origin;
+        this.Eye = origin;
+        this.Direction = direction.Normalize();
+        this.Near = near;
+        this.Far = far;
+    }
+
+    def At(distance: number) { return this.Origin.Add(this.Direction.Scale(distance)); }
+
+    // Slab test, including rays parallel to faces and origins inside a box.
+    def Intersects(b: spatial.Bounds, limit: number) {
+        var lo = this.Near;
+        var hi = math.Min(limit,this.Far);
+        for (var i=0; i<3; i+=1) {
+            var o = this.Origin.X;
+            var v = this.Direction.X;
+            var a = b.Min.X;
+            var z = b.Max.X;
+            if (i==1) { o = this.Origin.Y; v = this.Direction.Y; a = b.Min.Y; z = b.Max.Y; }
+            if (i==2) { o = this.Origin.Z; v = this.Direction.Z; a = b.Min.Z; z = b.Max.Z; }
+            if (v==0) {
+                if (o<a || o>z) { return false; }
+            } else {
+                var t = (a-o)/v;
+                var u = (z-o)/v;
+                lo = math.Max(lo,math.Min(t,u));
+                hi = math.Min(hi,math.Max(t,u));
+                if (lo>hi) { return false; }
+            }
+        }
+        return true;
+    }
+}
+
+export def Screen(camera: cam.Camera, x: number, y: number, rect: Viewport): Ray {
+    var u = (x-rect.Left)/rect.Width;
+    var v = (y-rect.Top)/rect.Height;
+    if (u<0 || u>=1 || v<0 || v>=1) { return null; }
+    var inverse = camera.Projection(rect.Aspect,true).Mul(camera.View()).Inverse();
+    var start = inverse.TransformPoint(math.Vec3.Create(2*u-1,1-2*v,-1));
+    var forward = camera.Target.Sub(camera.Position).Normalize();
+    var origin = camera.Position;
+    var axis = forward;
+    if (camera.OrthoHeight>0) {
+        origin = start.Sub(forward.Scale(camera.Near));
+    } else { axis = start.Sub(origin).Normalize(); }
+    var scale = 1/axis.Dot(forward);
+    var result = Ray(origin,axis,camera.Near*scale,camera.Far*scale);
+    result.Eye = camera.Position;
+    return result;
+}
+
+export class Contact {
+    var Distance: number;
+    var FaceIndex: number;
+    var Barycentric: math.Vec3;
+    var UV: math.Vec2;
+    var Normal: math.Vec3;
+    def Contact(limit: number) { this.Distance = limit; this.FaceIndex = -1; }
+}
+
+def Read3(b: stdio.IO.ByteBufferView, offset: number) {
+    return math.Vec3.Create(b.GetFloat32(offset),b.GetFloat32(offset+4),b.GetFloat32(offset+8));
+}
+
+// World-space positions keep distances comparable across nonuniform instance
+// scales. The skin matrices already include the joint world transforms.
+export class Triangles {
+    private var vertices: stdio.IO.ByteBufferView;
+    private var indices: stdio.IO.ByteBufferView;
+    private var morph: stdio.IO.ByteBufferView;
+    private var weights: Array<number> = [];
+    private var bones: Array<math.Mat4> = [];
+    private var stride: number;
+    private var count: number;
+    private var wide: bool;
+    private var first: number;
+    private var end: number;
+    private var points: Array<math.Vec3> = [];
+
+    def Triangles(g: geo.Geometry, first: number, count: number, weights: Array<number>, bones: Array<math.Mat4>) {
+        this.vertices = stdio.IO.ByteBufferView.New(g.Vertices);
+        this.stride = g.Format.Stride;
+        this.count = g.Vertices.Length/this.stride;
+        this.indices = stdio.IO.ByteBufferView.New(g.Indices);
+        this.wide = g.Wide;
+        this.first = first;
+        this.end = g.Indices.Length/2;
+        if (this.wide) { this.end /= 2; }
+        if (count>=0) { this.end = first+count; }
+        if (g.MorphCount>0) {
+            this.morph = stdio.IO.ByteBufferView.New(g.Deltas);
+            this.weights = weights;
+        }
+        this.bones = bones;
+    }
+
+    private def Index(i: number) {
+        if (this.wide) { return this.indices.GetUInt32(i*4); }
+        return this.indices.GetUInt16(i*2);
+    }
+
+    private def Position(i: number, world: math.Mat4) {
+        if (this.points[i]!=null) { return this.points[i]; }
+        var offset = i*this.stride;
+        var p = Read3(this.vertices,offset);
+        for (var j=0; j<this.weights.Length; j+=1) {
+            if (this.weights[j]!=0) { p = p.Add(Read3(this.morph,48*(j*this.count+i)).Scale(this.weights[j])); }
+        }
+        if (this.bones.Length==0) { p = world.TransformPoint(p); }
+        else {
+            var value = math.Vec3.Zero();
+            for (var j=0; j<8; j+=1) {
+                var k = offset+72+math.Floor(j/4)*32+(j%4)*4;
+                var w = this.vertices.GetFloat32(k+16);
+                if (w>0) {
+                    var id = this.vertices.GetFloat32(k);
+                    value = value.Add(this.bones[id].TransformPoint(p).Scale(w));
+                }
+            }
+            p = value;
+        }
+        this.points[i] = p;
+        return p;
+    }
+
+    private def UV(i: number) {
+        var k = this.stride*i+24;
+        return math.Vec2.Create(this.vertices.GetFloat32(k),this.vertices.GetFloat32(k+4));
+    }
+
+    def Trace(ray: Ray, world: math.Mat4, winding: number, hit: Contact) {
+        this.points.SetLength(0);
+        this.points.SetLength(this.count);
+        var changed = false;
+        for (var index=this.first; index+2<this.end; index+=3) {
+            var i = this.Index(index);
+            var j = this.Index(index+1);
+            var k = this.Index(index+2);
+            var a = this.Position(i,world);
+            var ab = this.Position(j,world).Sub(a);
+            var ac = this.Position(k,world).Sub(a);
+            var cross = ray.Direction.Cross(ac);
+            var det = ab.Dot(cross);
+            if (math.Abs(det)<=1e-9*ab.Length()*ac.Length() || det*winding<0) { continue; }
+            var from = ray.Origin.Sub(a);
+            var u = from.Dot(cross)/det;
+            if (u<0 || u>1) { continue; }
+            var q = from.Cross(ab);
+            var v = ray.Direction.Dot(q)/det;
+            if (v<0 || u+v>1) { continue; }
+            var t = ac.Dot(q)/det;
+            if (t<ray.Near || t>hit.Distance || (hit.FaceIndex>=0 && t==hit.Distance)) { continue; }
+            hit.Distance = t;
+            hit.FaceIndex = math.Floor(index/3);
+            hit.Barycentric = math.Vec3.Create(1-u-v,u,v);
+            hit.UV = this.UV(i).Scale(1-u-v).Add(this.UV(j).Scale(u)).Add(this.UV(k).Scale(v));
+            hit.Normal = ab.Cross(ac).Normalize().Scale(math.Sign(det));
+            changed = true;
+        }
+        return changed;
+    }
+}

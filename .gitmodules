@@ -1,0 +1,3 @@
+[submodule "examples/vendor/FeatherWidget"]
+	path = examples/vendor/FeatherWidget
+	url = https://github.com/Jack-Myth/FeatherWidget.git

@@ -1,0 +1,122 @@
+import rk from "../src/RenderKit";
+import render;
+import math;
+import stdio;
+import os;
+
+def Check(ok: bool, label: string) {
+    if (!ok) { throw Error(label); }
+}
+
+def Frame(app: rk.Application, s: rk.Scene, t: render.RenderTarget): render.Image {
+    app.Device.BeginFrame();
+    try { app.Graphics.Render(s,rk.OrthographicCamera(2),t); }
+    finally { app.Device.EndFrame(); }
+    if (app.Device.GetBackend()=="noop") { return null; }
+    return t.ReadImage();
+}
+
+def Blending(app: rk.Application, t: render.RenderTarget) {
+    var scene = rk.Scene();
+    scene.Background = [0,0,0,1];
+    var sprites = rk.Primitives("sprites");
+    var red = math.Vec3.UnitX();
+    var blue = math.Vec3.UnitZ();
+    var green = math.Vec3.UnitY();
+    var front = sprites.Sprite(math.Vec3.UnitZ(),1,red,0.5);
+    sprites.Sprite(math.Vec3.UnitZ().Scale(-1),1,blue,0.5);
+    scene.Add(sprites);
+    var m = rk.Material(0,1,0);
+    m.AlphaMode = "BLEND";
+    m.Opacity = 0.5;
+    m.Unlit = true;
+    var plane = rk.Mesh(rk.PlaneGeometry(),m);
+    scene.Add(plane);
+    var image = Frame(app,scene,t);
+    Check(app.Graphics.DrawCalls==3,"transparent mesh splits a sprite batch");
+    if (image!=null) {
+        var c = image.GetPixel(64,64);
+        Check(math.Abs(c[0]-128)<3 && math.Abs(c[1]-64)<3 && math.Abs(c[2]-32)<3,"back-to-front order");
+    }
+    plane.Visible = false;
+    sprites.Blend = "premultiplied";
+    image = Frame(app,scene,t);
+    Check(app.Graphics.DrawCalls==1,"coalesced sprites");
+    if (image!=null) {
+        var c = image.GetPixel(64,64);
+        Check(math.Abs(c[0]-128)<3 && math.Abs(c[2]-64)<3,"premultiplied blend");
+    }
+    sprites.Blend = "additive";
+    image = Frame(app,scene,t);
+    if (image!=null) {
+        var c = image.GetPixel(64,64);
+        Check(math.Abs(c[0]-128)<3 && math.Abs(c[2]-128)<3,"additive blend");
+    }
+    sprites.Clear();
+    var p = sprites.Emit(math.Vec3.Zero(),green,1,0.4,red);
+    sprites.Update(0.5,math.Vec3.Create(0,-2,0));
+    Check(p.Position.Y==0.25 && p.Velocity.Y==0,"integrated acceleration");
+    sprites.Update(0.5);
+    Check(sprites.Items.Length==0,"expired particles");
+    var points = rk.Primitives("points");
+    var lines = rk.Primitives("lines");
+    points.Point(math.Vec3.Create(0.25,0.25,0),red);
+    lines.Line(math.Vec3.Create(-0.8,0,0),math.Vec3.Create(0.8,0,0),green);
+    scene.Add(points);
+    scene.Add(lines);
+    image = Frame(app,scene,t);
+    Check(app.Graphics.DrawCalls==2,"native point and line batches");
+    if (image!=null) {
+        var pixels = 0;
+        for (var x=78; x<82; x+=1) {
+            for (var y=46; y<50; y+=1) {
+                if (image.GetPixel(x,y)[0]>220) { pixels += 1; }
+            }
+        }
+        Check(pixels==1,"one pixel point");
+        Check(image.GetPixel(64,63)[1]+image.GetPixel(64,64)[1]>220,"line rasterization");
+    }
+}
+
+def Helpers(app: rk.Application, t: render.RenderTarget) {
+    var s = rk.Scene();
+    var sun = rk.DirectionalLight();
+    var spot = rk.SpotLight();
+    var bulb = rk.PointLight();
+    s.Add(sun);
+    s.Add(spot);
+    s.Add(bulb);
+    var model = rk.LoadGltf(app.Device,"tests/Rig.gltf");
+    s.Add(model);
+    var h = rk.Helpers(s);
+    s.Add(h);
+    h.CameraRef = rk.PerspectiveCamera();
+    h.Rebuild(1);
+    var count = h.Items.Length;
+    h.Cameras = false;
+    h.Rebuild(1);
+    Check(h.Items.Length==count-12,"camera toggle");
+    h.Lights = false;
+    h.Rebuild(1);
+    Check(h.Items.Length>3 && h.Items.Length<count-12,"light toggle");
+    h.Bones = false;
+    var image = Frame(app,s,t);
+    Check(h.Items.Length==3,"bone toggle");
+    h.Axes = false;
+    h.Rebuild(1);
+    Check(h.Items.Length==0,"axes toggle");
+    model.Dispose();
+}
+
+def main() {
+    var backend = "d3d11";
+    if (os.Args().Length>0) { backend = os.Args()[0]; }
+    var app = rk.Application(256,256,"Primitive tests",backend,"src/shaders",true);
+    try {
+        var t = render.RenderTarget.Create(app.Device,128,128);
+        Blending(app,t);
+        Helpers(app,t);
+        t.Dispose();
+    } finally { app.Close(); }
+    stdio.Console.PrintLine("Primitive tests passed ("+backend+")");
+}

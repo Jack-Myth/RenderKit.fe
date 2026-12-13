@@ -2,7 +2,11 @@
 
 用 Feather 编写的 3D 场景库。包含透视与正交相机、轨道控制器、层级变换、共享网格、glTF 2.0 场景、骨骼蒙皮与形变动画、多光源与实时阴影、自定义 HLSL 材质、金属度与粗糙度 PBR、HDR 环境光照和可排序的后处理链。
 
-[后续开发清单与验收条件](TODO.md)
+[后续开发清单与验收条件](TODO.md) · [天空、水面与镜像](#天空水面与镜像) · [程序化建模](#程序化建模) · [后处理](#后处理)
+
+![Lagoon 日出、水面反射与薄膜金属](lagoon.png)
+
+[模型查看器](#模型查看器) · [拾取与辅助线](#拾取与辅助线) · [粒子](#点线精灵与粒子) · [HLSL 热重载](#hlsl-热重载)
 
 [车漆、玻璃和环境](#车漆玻璃和环境) · [压缩资源和异步加载](#压缩资源和异步加载)
 
@@ -31,12 +35,13 @@
 
 ## 运行
 
-Windows 上双击 `Materials.cmd` 对比车漆与玻璃，双击 `Valley.cmd` 查看实例山谷，双击 `Night.cmd` 查看夜港，双击 `Koi.cmd` 查看锦鲤，双击 `Harbor.cmd` 打开灯塔小岛，双击 `Studio.cmd` 启动材质展示，或双击 `Run.cmd` 启动 Orbit。左键拖动旋转视角，右键拖动平移，滚轮缩放，Esc 退出。启动器优先用环境变量 `FEATHER_EXE` 指向的可执行文件，其次使用相邻 ProjectFeather 的 `build/arch-test/feather.exe`，最后尝试 PATH 中的 `feather.exe`。
+Windows 上双击 `Lagoon.cmd` 查看日出与水面，双击 `Viewer.cmd` 启动模型查看器，双击 `Eclipse.cmd` 查看粒子轨道，双击 `Materials.cmd` 对比车漆与玻璃，双击 `Valley.cmd` 查看实例山谷，双击 `Night.cmd` 查看夜港，双击 `Koi.cmd` 查看锦鲤，双击 `Harbor.cmd` 打开灯塔小岛，双击 `Studio.cmd` 启动材质展示，或双击 `Run.cmd` 启动 Orbit。左键拖动旋转视角，右键拖动平移，滚轮缩放，Esc 退出。启动器优先用环境变量 `FEATHER_EXE` 指向的可执行文件，其次使用相邻 ProjectFeather 的 `build/arch-test/feather.exe`，最后尝试 PATH 中的 `feather.exe`。
 
 需要支持 `object` 字段和构造调用初始化、包含 `render.Mesh.PackVertices`、`render.GltfDocument.GetAccessor`、`GetImage`、`LoadAsync`、`render.Texture.DecodeKtx2`、`json.GetOrDefault`、`Device.SetTransform`、`window.Create` 的 `Hidden` 选项、`Device.GetCapabilities`、`Device.GetStats`、`Device.DrawInstanced` 及实例语义支持、`Shader.CreateHlsl`、`RenderTarget.ReadImage`、`RenderTarget.CreateDepth`、`Texture.CreateCube`、`RenderTarget.CreateCubeFace`、`Texture.LoadHdr` 和 `Texture.DecodeHdr` 的新版 Feather。请保持 feather.exe、modules 中的原生模块和声明来自同一次构建。以下 PowerShell 命令以 RenderKit.fe 仓库为工作目录。
 
 ```powershell
 $fe = '..\..\ProjectFeather\build\arch-test\feather.exe'
+.\Lagoon.cmd capture lagoon.png d3d12
 .\Valley.cmd capture valley.png d3d12
 .\Night.cmd capture night.png d3d12
 & $fe run examples/Koi.fe
@@ -51,6 +56,130 @@ $fe = '..\..\ProjectFeather\build\arch-test\feather.exe'
 ```
 
 [Hello.fe](examples/Hello.fe) 默认 D3D11，可运行 `& $fe run examples/Hello.fe -- d3d12`。[Orbit.fe](examples/Orbit.fe) 使用 Windows D3D11，运行时编译 [星空](examples/Sky.hlsl)、[云带](examples/Gas.hlsl) 和 [星环](examples/Rings.hlsl)。截图模式会将 2400×1520 离屏画面缩小为 1200×760。
+
+## 天空、水面与镜像
+
+运行 [Lagoon.cmd](Lagoon.cmd) 查看[完整示例](examples/Lagoon.fe)。按 T 让时间流动或暂停，W 切换水波，F 切换高度雾，P 切换后处理。截图模式使用隐藏窗口和固定时间。
+
+~~~feather
+var scene = rk.Scene();
+var sun = rk.DirectionalLight();
+scene.Add(sun);
+scene.Sky = rk.Atmosphere();
+scene.Sky.SetTime(7.5,sun);
+scene.Fog = rk.Fog();
+scene.Fog.Mode = "height";
+scene.Fog.Density = 0.02;
+scene.Fog.Falloff = 0.3;
+scene.Fog.Scattering = 0.04;
+
+var water = rk.WaterMaterial();
+var lake = rk.Mesh(rk.PlaneGeometry(80,80),water);
+lake.Rotation = math.Vec3.Create(-math.Pi/2,0,0);
+scene.Add(lake);
+scene.Post.Add(rk.Bloom(0.2,1));
+scene.Post.Add(rk.AutoExposure());
+scene.Post.Add(rk.ToneMapping());
+scene.Post.Add(rk.SMAA());
+~~~
+
+- 每帧在渲染前更新 `water.Time += app.DeltaTime;`。WaveStrength 控制波纹法线和反射扭曲，Reflectivity 控制反射强度。换成 `rk.MirrorMaterial()` 得到平滑水平镜面。波纹不改变网格轮廓。
+- 渲染器从镜像相机绘制一次线性 HDR 反射，复用场景变换、动画与阴影。所有镜面必须水平且位于同一世界高度，原点在反射平面上。镜像排除其他镜面、透射、BLEND 和粒子。内置材质裁去平面背后的片元，自定义 HLSL 需要自行裁剪。镜面材质保留 t5 给反射，不能同时使用发光贴图或光学图集。
+- `scene.Sky` 优先于 BackgroundMap，使用解析 Rayleigh、Mie 单次散射近似。SetTime 接受本地太阳时（小时），可同步根节点下的方向光。SunDirection 指向太阳，SunRadius 用弧度。Turbidity、Rayleigh、Mie、Intensity 分别控制浑浊度、分子散射、气溶胶散射和亮度。天空不自动替换用于 IBL 的 Environment。
+- `scene.Fog` 的 Mode 支持 `linear`（Near 到 Far 平滑过渡）、`exp2`（距离平方指数雾）、`height`（从 Height 高度按 Falloff 指数衰减）。Color 是线性 RGB。Scattering 大于零时，沿视线到内置网格表面的路径做 12 次方向光阴影采样。该近似不覆盖纯背景、粒子或任意自定义着色器。设为零可省去这部分开销。
+
+## 程序化建模
+
+[ModelingTests.fe](tests/ModelingTests.fe) 展示各生成器的输入、边界与顶点数检查。坐标列表使用 `Array<math.Vec3>`。普通生成器沿用 16 位索引上限，每次最多生成 65536 个顶点。
+
+| API | 用法 |
+| --- | --- |
+| `BezierCurve(points,segments)`、`CatmullRomCurve(points,segments)` | 返回包含两端的采样点数组。前者支持任意阶控制点，后者使用均匀参数。 |
+| `TubeGeometry(path,radius,sides)` | 沿折线或曲线采样点平行传输截面，不封端。 |
+| `LatheGeometry(profile,sides)` | 将 XY 轮廓绕 Y 轴旋转，X 是非负半径，Y 是高度。 |
+| `ShapeGeometry(points)`、`ExtrudeGeometry(points,depth)` | 简单 XY 多边形可为凹形，不重复首点，不支持孔洞或自交。挤出沿 +Z。 |
+| `HeightFieldGeometry(width,depth,columns,rows,heights)` | 高度为 Y，样本先沿 +X 排列，再沿 +Z 换行，按差分生成法线。 |
+| `TextGeometry(font,text,height,depth,resolution)` | 从 render.Font 光栅化字形生成像素风立体文字。支持 UTF-8、字距和换行。resolution 默认 32，不生成平滑矢量字形。 |
+| `MergeGeometry(parts,weld)` | 合并内置布局的静态网格，输出 32 位索引。传 true 时仅焊接所有顶点属性逐字节一致的顶点，保留 UV 缝与硬边。输入顶点应在同一坐标系。 |
+
+## 模型查看器
+
+双击 [Viewer.cmd](Viewer.cmd) 查看灯塔小岛，或将本地 glTF / GLB 文件拖入窗口。点击右侧按钮可以循环切换当前选项。左键旋转，右键平移，滚轮缩放。单击网格会显示包围盒和命中的三角形编号。
+
+![使用 FeatherWidget 的模型查看器](viewer.png)
+
+只有查看器和它的测试依赖 [FeatherWidget](https://github.com/Jack-Myth/FeatherWidget)。子模块位于 `examples/vendor/FeatherWidget`。首次克隆时加 `--recurse-submodules`，已有工作区在仓库根目录运行以下命令。
+
+```powershell
+git submodule update --init --recursive
+.\Viewer.cmd
+.\Viewer.cmd .\examples\Koi.glb
+.\Viewer.cmd capture viewer.png d3d12
+.\Viewer.cmd capture rig.png d3d11 examples/Koi.glb B
+```
+
+| 按键 | 操作 |
+| --- | --- |
+| O / S | 打开文件 / 切换文件中的场景 |
+| C | 透视、正交、文件内置相机 |
+| A / P | 下一动画或初始姿势 / 暂停或继续 |
+| M | 原始材质、白模、UV 网格 |
+| D | 彩色、法线、深度、运动矢量 |
+| X / K / B / L | 分别切换坐标轴、相机视锥、骨骼、灯光辅助线 |
+| F / R | 聚焦所选网格 / 重新框选整个模型 |
+
+[ViewerUI.fe](examples/ViewerUI.fe) 把同一个窗口、设备和 Canvas2D 交给 FeatherWidget 的 UiWindow 与 UiContext。每帧先由 RenderKit 将场景绘制到离屏目标，再由 ImageView 直接采样颜色纹理。摄像机控制和拾取使用控件布局后的实际边界。文件对话框、拖放与控件交互通过 UiWindow.RouteEvent 分发。场景逻辑在 [Inspector.fe](examples/Inspector.fe)，核心库不导入 UI 模块。
+
+## 拾取与辅助线
+
+```feather
+var picker = rk.Raycaster();
+var guides = rk.Helpers(scene);
+guides.Lights = false;
+scene.Add(guides);
+while (app.Poll(orbit)) {
+    if (app.Clicked) {
+        var hit = picker.Cast(scene,app.PointerRay(camera));
+        guides.Selection = null;
+        if (hit!=null) { guides.Selection = hit.Object; }
+    }
+    app.Render(scene,camera);
+}
+```
+
+- `app.PointerX`、`PointerY` 是逻辑窗口坐标。左键松开时，若拖动未超过 3 个逻辑像素，`Clicked` 在本帧为真。`app.Events` 保存这次 Poll 收到的事件，下一次 Poll 会清空。
+- 离屏画面使用 `rk.Viewport(width,height,left,top,pixelsWide,pixelsHigh)`。前四项为显示矩形，原点在左上角，后两项为实际渲染尺寸。可传给 `app.Poll(orbit,rect)` 限定拖动起点和滚轮范围。调用 `rk.ScreenRay(camera,x,y,rect)` 获取世界射线，矩形外返回 null。也可以用 `rk.Ray(origin,direction,near,far)` 构造射线。
+- `Cast(root,ray)` 返回距离最近的三角形交点，未命中返回 null。Object 是 Mesh，Point、Distance、Normal 在世界空间，法线朝向射线来向。FaceIndex 是几何体索引缓冲中的三角形序号，Barycentric 为重心坐标，UV 为原始 UV0，InstanceId 为实例下标或 -1。下标从 0 开始。
+- 拾取使用内置顶点布局、当前 LOD、形变和八权重蒙皮，先测包围盒，再测索引范围内的三角形。会跳过不可见或 `Pickable=false` 的子树。不会读取纹理透明度或执行自定义 HLSL 位移。点、线和精灵不参加三角形拾取。
+- `rk.Helpers(root)` 会跟踪坐标轴、灯光、导入相机和骨架。用 Axes、Lights、Cameras、Bones 独立控制，CameraRef 可指定另一台相机，Selection 可指定需要显示包围盒的网格。默认辅助线不做深度测试。
+
+## 点、线、精灵与粒子
+
+[Eclipse.cmd](Eclipse.cmd) 使用原生点图元绘制星空，线段绘制轨道，面向相机的精灵绘制发光核心，粒子绘制尾迹。按 P 暂停，L、S、T 分别切换轨道、星空和尾迹。程序见 [Eclipse.fe](examples/Eclipse.fe)。
+
+![Eclipse 粒子与轨道示例](eclipse.png)
+
+```feather
+var sparks = rk.Primitives("sprites");
+sparks.Blend = "additive";
+sparks.Soft = true;
+scene.Add(sparks);
+sparks.Emit(math.Vec3.Zero(),math.Vec3.UnitY(),1.5,0.12,math.Vec3.Create(0.2,1,2));
+sparks.Update(app.DeltaTime,math.Vec3.Create(0,-0.8,0));
+```
+
+`Primitives("points")` 用 Point(position,color,opacity) 添加单像素点，`"lines"` 用 Line(start,end,color,opacity) 添加线段，`"sprites"` 用 Sprite(position,size,color,opacity) 添加精灵。颜色为线性 RGB，Opacity 默认 1。Map 接受 sRGB 纹理。Emit 额外接收速度和寿命，按秒调用 Update 可推进位置、衰减透明度并移除到期粒子。
+
+Blend 支持 alpha、premultiplied、additive，均不写深度。透明网格与每个图元按相机空间中心深度稳定排序，连续的同批图元合并为一次实例绘制。纯加法混合直接整批提交。相交的透明面和线段仍有中心排序的局限。
+
+## HLSL 热重载
+
+```feather
+var grid = rk.WatchFragment(app.Device,"examples/UV.hlsl");
+grid.ReloadInterval = 0.25;
+```
+
+`WatchShader(device,vertexFile,fragmentFile)` 可同时监听两个阶段。首次加载需要有效程序。之后材质绘制时按间隔读取源码，也可主动调用 Refresh。修改后先编译当前使用的静态、蒙皮和实例化变体，全部成功后才替换程序并增加 Revision。失败时保留上一版，LastError 和控制台会给出文件、行号和编译信息。可在查看器按 M 切到 UV 网格，编辑 [UV.hlsl](examples/UV.hlsl) 验证。热重载只监听传入的两个文件。
 
 ## 车漆、玻璃和环境
 
@@ -73,8 +202,10 @@ glass.AttenuationColor = math.Vec3.Create(0.055,0.51,0.68);
 
 [Standard.hlsl](src/shaders/Standard.hlsl) 用第二层 GGX 高光表现清漆，按菲涅耳反射率衰减底层。透射使用线性 HDR 场景快照，按折射率计算折射方向。Thickness 和 AttenuationDistance 使用相同的场景单位，厚度每增加一个衰减距离，透射颜色就乘一次线性 AttenuationColor。距离为 0 表示不吸收。透明混合仍由 AlphaMode 控制。
 
-- 支持 glTF 的 `KHR_materials_clearcoat`、`KHR_materials_transmission`、`KHR_materials_ior`、`KHR_materials_volume` 参数。清漆、清漆粗糙度、清漆法线、透射和厚度的独立贴图暂未接入，遇到时会在 `model.Warnings` 提示。
-- 快照包含不透明物体和背景。每帧只取一次，无法看到另一块玻璃或后绘制的半透明物体。采样越出屏幕时使用环境光。带形变目标的网格占用 t7，透射只采样环境。透射物体不投射实心阴影。厚度由材质给定，不自动计算背面距离。
+- 支持 glTF 的 `KHR_materials_clearcoat`、`KHR_materials_transmission`、`KHR_materials_ior`、`KHR_materials_volume` 参数。这五种光学贴图均支持独立 UV 变换。使用任意一张时，渲染器把发光贴图和五张光学贴图打包到同一张 3×2 图集，保留全部阴影槽。每格按最大边长重采样，最高 2048²，使用重复 UV 和单级线性采样。若原地更新贴图，执行 `material.LayerRevision += 1;` 刷新图集。
+- `Anisotropy` 和 `AnisotropyRotation` 调整直射光下的方向性 GGX 高光。Sheen 是线性织物光泽颜色，SheenRoughness 控制散射宽度。Iridescence、FilmIOR、FilmThickness（纳米）控制三波长薄膜近似。glTF 的这三类可选扩展只读取颜色和数值，导入时给出提示，列为必需扩展时拒绝导入。
+- `rk.ToonMaterial(r,g,b)` 用 Steps 调整明暗分级，`rk.MatcapMaterial(texture)` 按视空间法线采样材质球。
+- 非 BLEND 透射网格按原点视深度从远到近排序，每层前重取快照，可看到已经绘制的玻璃。相交玻璃、同一网格内部和后绘制的透明物体不做逐像素排序。采样越出屏幕时使用环境光。带形变目标的网格占用 t7，透射只采样环境。透射物体不投射实心阴影。厚度由材质给定，不自动计算背面距离。
 - `scene.BackgroundMap` 与 `scene.Environment` 都接受线性 RGBA16F 经纬度全景或立方体纹理。前者决定可见背景，后者决定光照与反射。各自使用 BackgroundRotation、EnvironmentRotation（弧度）和 BackgroundIntensity、EnvironmentIntensity，默认背景仍用纯色。
 
 ### 反射探针
@@ -105,6 +236,11 @@ try {
 | 2 | NormalMap | 线性切线空间法线，使用第二套 UV 或旋转时按变换后的 UV 重建切线 |
 | 3 | OcclusionMap | 线性 R，未单独绑定时从 OrmMap 取 R |
 | 4 | EmissiveMap | RGB 从 sRGB 转到线性，再乘线性 Emissive |
+| 5 | ClearcoatMap | 线性 R |
+| 6 | ClearcoatRoughnessMap | 线性 G |
+| 7 | ClearcoatNormalMap | 切线空间法线，使用 ClearcoatNormalScale |
+| 8 | TransmissionMap | 线性 R |
+| 9 | ThicknessMap | 线性 G |
 
 顶点色和 glTF 材质因子按线性值处理。脚本设置的 Material.Color 使用 sRGB。内置材质和后处理的最终显示采用同一条分段 sRGB 曲线。纹理解码器保留编码值，同一图像可用于不同用途，颜色转换在 HLSL 中执行。
 
@@ -148,6 +284,8 @@ scene.Add(spot);
 | --- | --- | --- |
 | `DirectionalLight` | 平行光，照度为 lux | 1 张正交深度图，或 2 至 4 级级联 |
 | `SpotLight` | 光强为 cd，内外半锥角用弧度，内角小于外角，外角最大 π/2 | 1 张透视深度图 |
+| `HemisphereLight` | 沿 Direction 在天空 Color 与地面 Ground 之间按法线插值 | 无投影 |
+| `RectAreaLight` | 单面矩形，Width 和 Height 用世界单位，Direction 为出光方向。4×4 面积积分近似 | 无投影 |
 | `PointLight` | 光强为 cd，向所有方向发光 | 1 张深度立方体，绘制 6 个面 |
 
 - 点光源和聚光灯按距离平方反比衰减，计算时将距离下限设为 0.01。Range 为 0 时无限延伸，正值让光在指定半径处衰减至零。阴影 Near 和 Far 默认是 0.05 和 50，Far 受正值 Range 限制。
@@ -276,6 +414,14 @@ pipe.Scale = 0.85;
 
 | 效果 | 参数与行为 |
 | --- | --- |
+| `rk.GTAO(radius,strength)` | 六个方向切片，每侧六个采样点搜索地平线，按余弦可见弧积分，再做双边滤波。与 SSAO 任选其一。 |
+| `rk.SSR(strength,distance,thickness)` | 视空间反射光线最多步进 64 次，按几何法线和材质 Roughness 混合。仅覆盖屏幕内的可见信息，未命中时保留原有光照。 |
+| `rk.MotionBlur(shutter,limit)` | 复用运动矢量，限制最大像素长度，首次渲染和历史重置后不模糊。 |
+| `rk.Outline(width,color)` | 默认使用法线和深度边缘。设置 `effect.SelectedOnly = true` 后，只画 `mesh.Highlighted = true` 的可见轮廓。SSR 和选中描边共用一次遮罩绘制。 |
+| `rk.AutoExposure(key,minimum,maximum,speed)` | GPU 逐级归约对数亮度，用真实时间调整增益。默认值为 0.18、0.25、4、3。放在色调映射前，每条链只启用一个。 |
+| `rk.SMAA()` | 三阶段形态抗锯齿近似，检测亮度边缘，解析估算亚像素覆盖率，再做邻域混合。没有使用标准 SMAA 查找表。 |
+| `rk.LensFlare(strength,threshold)` | 从 HDR 高亮产生沿画面中心分布的彩色镜头鬼影。 |
+| `rk.LensDistortion(distortion,dispersion)` | 径向镜头畸变和红蓝通道色散。 |
 | `rk.SSAO(radius,strength)` | Radius 用世界单位，Bias 为法线方向判定偏移。按视空间位置采样，结合深度和法线做双边滤波。 |
 | `rk.FXAA()` | 亮度边缘检测和沿边采样。Strength 控制结果混合比例，常放在色调映射之后。 |
 | `rk.TAA(strength)` | 8 帧抖动序列、速度重投影、深度剔除和邻域钳制。Strength 控制历史权重。 |
@@ -288,7 +434,7 @@ pipe.Scale = 0.85;
 
 ### 几何数据和时序限制
 
-- 启用 SSAO、景深、TAA 或相应调试模式时，`app.Graphics.NormalDepthTexture()` 返回当前内部纹理。RGB 存视空间几何法线，A 存线性视深度，背景深度为 0。运动模式和 TAA 另有 `MotionTexture()`，RG 存当前 UV 减上一帧 UV，B 为上一帧预期深度，A 为有效标志。未生成时返回 null。两张纹理由渲染器持有，调用方无需释放，不要跨帧保存。
+- 启用 SSAO、GTAO、SSR、描边、运动模糊、景深、TAA 或相应调试模式时，`app.Graphics.NormalDepthTexture()` 返回当前内部纹理。RGB 存视空间几何法线，A 存线性视深度，背景深度为 0。运动模式、运动模糊和 TAA 另有 `MotionTexture()`，RG 存当前 UV 减上一帧 UV，B 为上一帧预期深度，A 为有效标志。未生成时返回 null。两张纹理由渲染器持有，调用方无需释放，不要跨帧保存。
 - 几何阶段使用默认顶点路径，覆盖静态网格、蒙皮、形变、实例变换和 MASK 裁剪。BLEND 不写入几何数据。自定义顶点位移、片元裁剪和法线贴图不会自动同步到这些缓冲区。可用 `GeometryDrawCalls` 查看额外绘制次数。
 - 一个 Renderer 保留一个连续视图的历史。切换相机、目标、分辨率、投影或处理链，以及大幅跳转时会重置。交替渲染多个视图不会沿用前一个视图的历史。剪辑、传送或同一相机瞬间换景时可主动调用 `scene.Post.ResetHistory()`。透明叠层和快速运动边缘仍可能出现时序残影。
 
@@ -338,7 +484,7 @@ while (app.Poll(orbit)) {
 - `FragmentMaterial(device, fragment, shaders="src/shaders")` 使用默认的 Mesh.hlsl。按顺序接收 float4 SV_POSITION、float4 TEXCOORD0（xy 为 UV0，zw 为 UV1）、float3 TEXCOORD1（世界法线）、float3 TEXCOORD2（世界坐标）、float4 COLOR0 和 float4 TEXCOORD3（切线和手性）。只用 UV0 可声明 float2 TEXCOORD0。可省略末尾不用的参数。
 - `ShaderMaterial(device, vertex, fragment)` 可自定义两个阶段。两个字符串也可以用 `stdio.IO.ReadAllText` 读取。顶点属性有 POSITION、NORMAL、TANGENT、TEXCOORD0、TEXCOORD1、COLOR0。带关节时定义 RK_SKIN，第一组关节使用 BLENDINDICES 和 BLENDWEIGHT，第二组使用 TEXCOORD6 和 TEXCOORD7。自定义顶点阶段自行处理蒙皮与形变，t7/s7 与 t8/s8 分别用于形变和骨骼。编译一次后复用材质，出错时查看 `err.message`。
 - `mat.SetVec4(name,x,y=0,z=0,w=0)` 按名称缓存 Uniform。矩阵和数组用 `mat.Set(uniform, values)`，其中 values 为列主序或连续分量数组。标量放在 float4 的 x 分量。
-- [Shadow.hlsl](src/shaders/Shadow.hlsl) 声明灯光和阴影数据。`u_rkLights.x` 是灯数，`u_rkLightData[64]` 每盏灯占 4 个 float4。用 `incident(i,world,normal,receiver,toLight)` 获取含衰减和投影的辐照颜色及指向光源的向量，i 从 0 开始。平面阴影用 t6、t9 至 t13，立方体用 t14、t15，比较采样器使用对应的 s 寄存器。拼接源码的示例见 [Koi.fe](examples/Koi.fe)。
+- [Shadow.hlsl](src/shaders/Shadow.hlsl) 声明灯光和阴影数据。`u_rkLights.x` 是灯数，`u_rkLightData[64]` 每盏灯占 4 个 float4。用 `shadowAt(i,world,normal,receiver,layer)` 取得阴影可见度。对直射光遍历 `samplesForLight(i)` 个采样点，用 `incident(i,j,world,normal,toLight)` 获取衰减后的辐照颜色及光源方向。半球光用 `hemisphere(i,normal)`。平面阴影用 t6、t9 至 t13，立方体用 t14、t15，比较采样器使用对应的 s 寄存器。拼接源码的示例见 [Koi.fe](examples/Koi.fe)。
 - `u_rkEye` 在透视模式下是相机位置和 1，正交模式下是朝向相机的方向和 0。`u_rkNormal` 是模型矩阵的逆转置。材质的 Map 绑定到 t0 和 s0，采样器名为 `s_rkMap`。
 - 直接编译源码使用 Windows D3D11 或 D3D12、Shader Model 5.0 和 main 入口。每阶段一个 b0，支持 float4、列主序 float3x3、float4x4 及其数组。源码须自包含。RenderKit 全部着色器使用运行时编译的 HLSL，默认 D3D11。当前不支持 Vulkan、OpenGL 或 Metal。
 
@@ -456,6 +602,11 @@ var app = rk.Application(320,240,"Offscreen","d3d11","src/shaders",true);
 - [PunctualTests.fe](tests/PunctualTests.fe) 检查灯光导入、锥角、衰减、阴影预算、六面投影、级联交界和相机微移。用 Blender 5.3.1 在独立后台进程执行 `blender --background --factory-startup --python tests/ExportLights.py` 可重新生成 [Punctual.gltf](tests/Punctual.gltf)。
 - [SceneTests.fe](tests/SceneTests.fe) 检查多场景选择、相机、共享网格和材质、GLB 内嵌图片、透明排序、镂空投影、遮挡物移动和软阴影边缘。
 - [AnimationTests.fe](tests/AnimationTests.fe) 检查独立混合器、三种插值、倒放与循环、连续交叉淡入淡出、分层权重、手写轨道，以及两个 Direct3D 后端上的帆船位移和首尾像素。
-- [MaterialTests.fe](tests/MaterialTests.fe) 检查五套贴图变换、sRGB 转换、清漆、折射、厚度吸收、背景与环境旋转、探针捕获和天空盒方向。
+- [InteractionTests.fe](tests/InteractionTests.fe) 验证高 DPI 和离屏射线、最近三角形与实例拾取、编译失败回退和热重载恢复。测试故意触发两次 HLSL 编译错误，控制台会显示 brokenColor 与 invalid_instance。
+- [PrimitiveTests.fe](tests/PrimitiveTests.fe) 验证点和线的像素、精灵与网格排序、混合模式、粒子生命周期和辅助线开关。
+- [ViewerTests.fe](tests/ViewerTests.fe) 使用 FeatherWidget 控件树验证按钮、复选框、滑块、视口缩放、侧栏隔离、模型切换和调试模式。
+- [VisualTests.fe](tests/VisualTests.fe) 读回昼夜天空、雾、面光源、玻璃叠层、图集刷新、水面、SSR、曝光历史以及选中描边。
+- [ModelingTests.fe](tests/ModelingTests.fe) 验证建模生成器，文字测试使用 Windows 自带的 Arial。
+- [MaterialTests.fe](tests/MaterialTests.fe) 检查十套贴图变换、sRGB 转换、清漆、折射、厚度吸收、背景与环境旋转、探针捕获和天空盒方向。
 - [AssetTests.fe](tests/AssetTests.fe) 对比无压缩与 Meshopt 的顶点和索引，检查异步通知、取消、错误回收。设置 `FEATHER_RENDER_CODECS` 或传入 `.\Test.ps1 -CodecDirectory <目录>` 时验证 Draco、Basis 和四级 mip 采样，未配置时检查缺少解码器的报错。压缩样本可用 Blender 后台运行 [ExportCodecs.py](tests/ExportCodecs.py) 重新生成。
 - [DeformTests.fe](tests/DeformTests.fe) 验证逆绑定矩阵、关节混合、UV1、形变初值、实例隔离、片段合并、阴影位置与自定义片元材质。

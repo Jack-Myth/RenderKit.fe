@@ -1,0 +1,39 @@
+import rk from "../src/RenderKit";
+import geo from "../src/core/Geometry";
+import math;
+import render;
+import stdio;
+import os;
+
+def Check(ok: bool, why: string) {
+    if (!ok) { throw Error(why); }
+}
+
+def main() {
+    var path: Array<math.Vec3> = [math.Vec3.Zero(),math.Vec3.UnitX(),math.Vec3.Create(2,1,0)];
+    var curve = rk.BezierCurve(path,12);
+    var spline = rk.CatmullRomCurve(path,12);
+    Check(spline[6].X==1 && spline[6].Y==0 && curve[6].Y==0.25,"curve interpolation");
+    var tube = rk.TubeGeometry(curve,0.25,8);
+    Check(tube.Indices.Length==12*8*12 && tube.Bounds().Min.Z<=-0.24,"tube");
+    var profile: Array<math.Vec3> = [math.Vec3.Zero(),math.Vec3.UnitX(),math.Vec3.UnitY()];
+    var lathe = rk.LatheGeometry(profile,16);
+    Check(lathe.Indices.Length==16*12 && lathe.Bounds().Max.X==1,"lathe poles");
+    var poly: Array<math.Vec3> = [math.Vec3.Zero(),math.Vec3.UnitY(),math.Vec3.Create(0.5,0.5,0),
+        math.Vec3.Create(1,1,0),math.Vec3.UnitX()];
+    var flat = rk.ShapeGeometry(poly);
+    var solid = rk.ExtrudeGeometry(poly,0.5);
+    Check(flat.Indices.Length==18 && solid.Indices.Length==96 && solid.Bounds().Max.Z==0.5,"concave extrusion");
+    var parts: Array<geo.Geometry> = [flat,flat];
+    var merged = rk.MergeGeometry(parts);
+    var welded = rk.MergeGeometry(parts,true);
+    Check(merged.Vertices.Length==2*flat.Vertices.Length && welded.Vertices.Length==flat.Vertices.Length &&
+        welded.Indices.Length==72 && welded.Wide,"merge and weld");
+    var heights: Array<number> = [0,1,0,2];
+    var grid = rk.HeightFieldGeometry(3,2,2,2,heights);
+    Check(grid.Bounds().Max.Y==2 && grid.Indices.Length==12,"height field");
+    var font = render.Font.Load("C:/Windows/Fonts/arial.ttf");
+    var text = rk.TextGeometry(font,"Aé\nV",1,0.25,24);
+    Check(text.Bounds().Max.Z==0.25 && text.Bounds().Min.Y<0,"multiline UTF-8 text");
+    stdio.Console.PrintLine("Modeling tests passed");
+}

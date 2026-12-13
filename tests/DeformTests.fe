@@ -123,6 +123,8 @@ def main() {
             if (i==1 || i==2) { x = 128; }
             if (i==2) { y = 64; }
             if (backend != "noop") {
+                var pick = rk.Raycaster().Cast(model,rk.ScreenRay(camera,x,y,rk.Viewport(256,256)));
+                Check(pick!=null && pick.Object==part,"ray follows skin and morph");
                 var image = target.ReadImage();
                 var color = image.GetPixel(x,y);
                 Check(color[1]>240 && color[0]<10,"skin + UV1 + morph position");

@@ -1,0 +1,142 @@
+import rk from "../src/RenderKit";
+import widgets from "../examples/ViewerUI";
+import core from "../examples/vendor/FeatherWidget/fw/core";
+import controls from "../examples/vendor/FeatherWidget/fw/controls";
+import layout from "../examples/vendor/FeatherWidget/fw/layout";
+import viewer from "../examples/Inspector";
+import math;
+import os;
+import render;
+import stdio;
+
+def Check(ok: bool, label: string) {
+    if (!ok) { throw Error(label); }
+}
+
+def Draw(v: viewer.Inspector, target: render.RenderTarget) {
+    var d = v.App.Device;
+    d.BeginFrame();
+    try { v.App.Graphics.Render(v.Scene,v.Camera,target); }
+    finally { d.EndFrame(); }
+}
+
+def Gather(node: core.Widget, all: Array<core.Widget>): void {
+    if (node is layout.Container) {
+        var children = (node as layout.Container).ChildList();
+        for (var i=0; i<children.Length; i+=1) { Gather(children[i],all); }
+    } else { all.Add(node); }
+}
+
+// Exercise the same widget tree used by Viewer.cmd without capturing the desktop mouse.
+def WidgetPanel(v: viewer.Inspector) {
+    var panel = widgets.Panel(v);
+    var d = v.App.Device;
+    var target = render.RenderTarget.Create(d,1280,800);
+    var ctx = panel.Host.Context;
+    ctx.DisplayScale = 1;
+    panel.Render(target);
+    var box = panel.Preview.Bounds;
+    Check(ctx.Device==d && ctx.Window==v.App.Window && box.Width>900,"shared widget host and view");
+    Check(panel.Host.HitTest(box.Width/2,box.Y+box.Height/2)==panel.Preview,"image view hit test");
+    var nodes: Array<core.Widget> = [];
+    Gather(panel.Host.Content,nodes);
+    var clicked = false;
+    var toggled = false;
+    var adjusted = false;
+    for (var i=0; i<nodes.Length; i+=1) {
+        var node = nodes[i];
+        var b = node.Bounds;
+        var x = b.X+b.Width/2;
+        var y = b.Y+b.Height/2;
+        if (node is controls.Button && (node as controls.Button).TextValue=="透视") {
+            Check(panel.Host.HitTest(x,y)==node,"camera button bounds");
+            (node as controls.Button).Pressed = true;
+            node.OnMouseUp(ctx,core.MouseInfo(x,y,0,0,1));
+            clicked = v.CameraIndex==1;
+        }
+        if (node is controls.Checkbox && (node as controls.Checkbox).TextValue=="坐标轴  X") {
+            node.OnMouseDown(ctx,core.MouseInfo(x,y,0,0,1));
+            toggled = v.Guides.Axes;
+        }
+        if (node is controls.Slider) {
+            (node as controls.Slider).UpdateFromX(ctx,x);
+            adjusted = math.Abs(v.Scene.EnvironmentIntensity-1)<0.001;
+        }
+    }
+    Check(clicked && toggled && adjusted,"FeatherWidget button, checkbox and slider");
+    v.Command("C");
+    v.Command("X");
+    ctx.PixelsPerWindowX = 2;
+    ctx.PixelsPerWindowY = 2;
+    var resized = render.RenderTarget.Create(d,1024,720);
+    panel.Render(resized);
+    Check(panel.Rect.Width*2==panel.Preview.Bounds.Width && panel.Rect.Width<box.Width/2,"DPI and view resize");
+    v.App.PointerX = panel.Rect.Left+panel.Rect.Width*0.31;
+    v.App.PointerY = panel.Rect.Top+panel.Rect.Height*0.58;
+    v.App.Clicked = true;
+    panel.Events();
+    Check(v.Selection!=null,"selection follows widget viewport");
+    var selection = v.Selection;
+    v.App.PointerX = panel.Rect.Left+panel.Rect.Width+25;
+    panel.Events();
+    Check(v.Selection==selection,"sidebar click is not a scene click");
+    v.App.Clicked = false;
+    panel.Dispose();
+    target.Dispose();
+    resized.Dispose();
+    v.Command("R");
+}
+
+def main() {
+    var backend = "d3d11";
+    if (os.Args().Length>0) { backend = os.Args()[0]; }
+    var app = rk.Application(256,256,"Viewer",backend,"src/shaders",true);
+    try {
+        var v = viewer.Inspector(app,"tests/Pair.gltf");
+        var t = render.RenderTarget.Create(app.Device,128,128);
+        Check(v.SceneCount==2 && v.SceneIndex==1 && v.Meshes.Length==4,"default glTF scene");
+        WidgetPanel(v);
+        v.Command("S");
+        Check(v.SceneIndex==0 && v.Meshes.Length==0,"empty scene");
+        v.Command("S");
+        v.Command("C");
+        Check(v.Camera.OrthoHeight>0 && v.CameraIndex==1,"orthographic");
+        v.Command("C");
+        Check(v.CameraIndex==2 && v.Camera.OrthoHeight==2,"embedded camera");
+        Draw(v,t);
+        v.Pick(80,148,256,256,128,128);
+        Check(v.Selection!=null && v.Selection.Object==v.Meshes[0],"viewport picking");
+        v.Command("F");
+        Check(v.CameraIndex==0 && v.Camera.Target.X<0,"frame selected");
+        v.Command("R");
+        Check(math.Abs(v.Camera.Target.X)<0.001,"frame whole scene");
+        var original = v.Meshes[0].Surface;
+        v.Command("M");
+        Check(v.Meshes[0].Surface==v.Clay,"clay");
+        v.Command("M");
+        Draw(v,t);
+        Check(v.Meshes[0].Surface==v.Grid,"UV override");
+        v.Command("M");
+        Check(v.Meshes[0].Surface==original,"restore original material");
+        var failed = false;
+        try { v.Open("tests/no-such-model.glb"); } catch (err) { failed = true; }
+        Check(failed && v.File=="Pair.gltf" && v.SceneIndex==1,"failed open preserves current model");
+        v.Open("tests/Rig.gltf");
+        Check(v.Selection==null && v.ClipIndex==0,"model switch and playback");
+        v.Command("P");
+        Check(v.Model.Mixer.Paused,"pause");
+        v.Command("A");
+        Check(v.ClipIndex==-1,"rest pose");
+        v.Command("A");
+        v.Command("B");
+        Check(!v.Model.Mixer.Paused && v.Guides.Bones,"resume and show bones");
+        for (var i=0; i<4; i+=1) {
+            v.Command("D");
+            Draw(v,t);
+        }
+        Check(v.Scene.Post.Output=="color","debug views");
+        v.Model.Dispose();
+        t.Dispose();
+    } finally { app.Close(); }
+    stdio.Console.PrintLine("Viewer tests passed ("+backend+")");
+}

@@ -1,4 +1,7 @@
 import math;
+import model from "./core/Modeling";
+import prim from "./core/Primitives";
+import pick from "./core/Picking";
 import json;
 import gltf from "./core/Gltf";
 import anim from "./core/Animation";
@@ -45,6 +48,33 @@ export def TorusGeometry(radius = 1, tube = 0.12, sides = 64, rows = 16) {
     return geo.RoundSurface(radius, tube, sides, rows);
 }
 
+export def BezierCurve(points: Array<math.Vec3>, segments = 32) {
+    return model.Bezier(points,segments);
+}
+export def CatmullRomCurve(points: Array<math.Vec3>, segments = 32) {
+    return model.Spline(points,segments);
+}
+export def TubeGeometry(points: Array<math.Vec3>, radius = 0.1, sides = 12) {
+    return model.Tube(points,radius,sides);
+}
+export def LatheGeometry(profile: Array<math.Vec3>, sides = 48) {
+    return model.Lathe(profile,sides);
+}
+export def ShapeGeometry(points: Array<math.Vec3>) { return model.Shape(points,0); }
+export def ExtrudeGeometry(points: Array<math.Vec3>, depth = 1) {
+    if (depth<=0) { throw Error("expected positive extrusion depth"); }
+    return model.Shape(points,depth);
+}
+
+export def MergeGeometry(parts: Array<geo.Geometry>, weld = false) { return model.Merge(parts,weld); }
+export def TextGeometry(font: render.Font, text: string, height = 1, depth = 0.15, resolution = 32) {
+    return model.Text(font,text,height,depth,resolution);
+}
+
+export def HeightFieldGeometry(width: number, depth: number, columns: number, rows: number, heights: Array<number>) {
+    return geo.HeightField(width,depth,columns,rows,heights);
+}
+
 export def MeshGeometry(mesh: render.Mesh) {
     return geo.FromMesh(mesh);
 }
@@ -54,7 +84,7 @@ export class Material {
     var Map: render.Texture;
     var Unlit = false;
     var Name: string;
-    // Two affine rows per map. Slots are base, metallic/roughness, normal, occlusion, emissive.
+    // Two affine rows per map. Optical maps follow the five core glTF textures.
     var UV: Array<number> = [];
 
     def SetUV(slot: number, uv = 0, x = 0, y = 0, angle = 0, sx = 1, sy = 1) {
@@ -69,12 +99,40 @@ export class Material {
 
     def Material(r = 1, g = 1, b = 1) {
         this.Color = math.Vec3.Create(r,g,b);
-        this.UV.SetLength(40);
-        for (var i=0; i<5; i+=1) { this.SetUV(i); }
+        this.UV.SetLength(80);
+        for (var i=0; i<10; i+=1) { this.SetUV(i); }
+    }
+}
+
+export class ToonMaterial extend Material {
+    var Steps = 4;
+    def ToonMaterial(r = 1,g = 1,b = 1) { super(r,g,b); }
+}
+
+export class MatcapMaterial extend Material {
+    def MatcapMaterial(texture: render.Texture) {
+        super();
+        this.Map = texture;
+        this.Unlit = true;
     }
 }
 
 export class StandardMaterial extend Material {
+    // Increment after updating an optical texture in place.
+    var LayerRevision = 0;
+    var ClearcoatMap: render.Texture;
+    var ClearcoatRoughnessMap: render.Texture;
+    var ClearcoatNormalMap: render.Texture;
+    var ClearcoatNormalScale = 1;
+    var TransmissionMap: render.Texture;
+    var ThicknessMap: render.Texture;
+    var Anisotropy = 0;
+    var AnisotropyRotation = 0;
+    var Iridescence = 0;
+    var FilmThickness = 400;
+    var FilmIOR = 1.3;
+    var Sheen: math.Vec3;
+    var SheenRoughness = 0.5;
     var Clearcoat = 0;
     var ClearcoatRoughness = 0;
     var Transmission = 0;
@@ -94,6 +152,7 @@ export class StandardMaterial extend Material {
 
     def StandardMaterial(r = 1, g = 1, b = 1, metalness = 0, roughness = 0.5) {
         super(r,g,b);
+        this.Sheen = math.Vec3.Zero();
         this.Emissive = math.Vec3.Zero();
         this.AttenuationColor = math.Vec3.One();
         this.Metalness = metalness;
@@ -101,7 +160,29 @@ export class StandardMaterial extend Material {
     }
 }
 
-// Compile once. The default vertex shader exposes UV0, world normal and world position.
+// All visible mirrors share one horizontal plane and one HDR reflection pass.
+export class MirrorMaterial extend StandardMaterial {
+    var Reflectivity = 1;
+    var WaveStrength = 0;
+    var Time = 0;
+
+    def MirrorMaterial() { super(1,1,1,0,0.1); }
+}
+
+export class WaterMaterial extend MirrorMaterial {
+    def WaterMaterial() {
+        super();
+        this.Color = math.Vec3.Create(0.04,0.26,0.31);
+        this.WaveStrength = 0.12;
+        this.IOR = 1.333;
+    }
+}
+
+def ShaderSource(path: string, source: string) {
+    return "#line 1 \""+path.Replace("\\","/").Replace("\"","_")+"\"\n"+source;
+}
+
+// The default vertex shader exposes UV0, world normal and world position.
 export class ShaderMaterial extend Material {
     private var pass: lighting.SurfacePass;
     private var device: render.Device;
@@ -112,6 +193,53 @@ export class ShaderMaterial extend Material {
         this.device = device;
         this.pass = lighting.SurfacePass(device,vertex,fragment);
         this.pass.Prepare(false);
+    }
+
+    private var vertexFile: string;
+    private var fragmentFile: string;
+    private var seenVertex: string;
+    private var seenFragment: string;
+    private var nextPoll: number;
+    private var reading: bool;
+    var LastError: string;
+    var Revision = 1;
+    var ReloadInterval = 0.25;
+
+    def Watch(vertexFile: string, fragmentFile: string, vertex: string, fragment: string) {
+        this.vertexFile = vertexFile;
+        this.fragmentFile = fragmentFile;
+        this.seenVertex = vertex;
+        this.seenFragment = fragment;
+        this.nextPoll = 0;
+    }
+
+    // Source comparisons catch rapid edits even on coarse timestamp filesystems.
+    // A failed candidate never replaces any of the working pipeline variants.
+    def Refresh(): bool {
+        if (this.vertexFile=="") { return false; }
+        this.nextPoll = time.Monotonic()+this.ReloadInterval;
+        try {
+            this.reading = true;
+            var vs = stdio.IO.ReadAllText(this.vertexFile);
+            var ps = stdio.IO.ReadAllText(this.fragmentFile);
+            this.reading = false;
+            if (this.seenVertex==vs && this.seenFragment==ps && this.seenVertex!="") { return false; }
+            this.seenVertex = vs;
+            this.seenFragment = ps;
+            var candidate = lighting.SurfacePass(this.device,ShaderSource(this.vertexFile,vs),ShaderSource(this.fragmentFile,ps));
+            candidate.Match(this.pass);
+            this.pass.Dispose();
+            this.pass = candidate;
+            this.Revision += 1;
+            this.LastError = "";
+            return true;
+        } catch (err) {
+            if (this.reading) { this.seenVertex = ""; }
+            var message = this.vertexFile+" | "+this.fragmentFile+" - "+err.message;
+            if (message!=this.LastError) { stdio.Console.PrintLine(message); }
+            this.LastError = message;
+            return false;
+        }
     }
 
     def SetVec4(name: string, x: number, y = 0, z = 0, w = 0) {
@@ -128,6 +256,7 @@ export class ShaderMaterial extend Material {
     }
 
     def Bind(skin: bool, instanced: bool) {
+        if (this.vertexFile!="" && time.Monotonic()>=this.nextPoll) { this.Refresh(); }
         this.pass.Bind(skin,this.AlphaMode == "BLEND",instanced);
         for (var i = 0; i < this.parameters.Length; i += 1) {
             this.device.SetUniform(this.parameters[i],this.values[i]);
@@ -149,14 +278,30 @@ export def FragmentMaterial(device: render.Device, fragment: string, shaders = "
     return ShaderMaterial(device,lighting.Source(shaders,"Mesh"),fragment);
 }
 
+export def WatchShader(device: render.Device, vertexFile: string, fragmentFile: string) {
+    try {
+        var vs = stdio.IO.ReadAllText(vertexFile);
+        var ps = stdio.IO.ReadAllText(fragmentFile);
+        var result = ShaderMaterial(device,ShaderSource(vertexFile,vs),ShaderSource(fragmentFile,ps));
+        result.Watch(vertexFile,fragmentFile,vs,ps);
+        return result;
+    } catch (err) { throw Error(vertexFile+" | "+fragmentFile+" - "+err.message); }
+}
+
+export def WatchFragment(device: render.Device, fragmentFile: string, shaders = "src/shaders") {
+    return WatchShader(device,stdio.Paths.Join(shaders,"Mesh.hlsl"),fragmentFile);
+}
+
 export class Group extend anim.Transform {
     var Name: string;
     var CastShadow = true;
     var ReceiveShadow = true;
     var Visible = true;
+    var Pickable = true;
     private var parent: Group;
     private var children: Array<Group> = [];
 
+    def Parent(): Group { return this.parent; }
     def ChildCount() { return this.children.Length; }
     def Child(index: number) { return this.children[index]; }
 
@@ -304,6 +449,56 @@ export class DirectionalLight extend Light {}
 export class PointLight extend Light {}
 export class SpotLight extend Light {}
 
+export class HemisphereLight extend Light {
+    var Ground: math.Vec3;
+    def HemisphereLight() {
+        super();
+        this.Direction = math.Vec3.UnitY();
+        this.Ground = math.Vec3.Create(0.1,0.08,0.06);
+    }
+}
+
+export class RectAreaLight extend Light {
+    var Width = 1;
+    var Height = 1;
+}
+
+export class Fog {
+    var Mode = "exp2";
+    var Color: math.Vec3;
+    var Near = 1;
+    var Far = 80;
+    var Density = 0.03;
+    var Height = 0;
+    var Falloff = 0.35;
+    var Scattering = 0;
+
+    def Fog() { this.Color = math.Vec3.Create(0.58,0.69,0.82); }
+}
+
+export class Atmosphere {
+    var SunDirection: math.Vec3;
+    var Intensity = 1;
+    var Turbidity = 2;
+    var Rayleigh = 1;
+    var Mie = 0.005;
+    var SunRadius = 0.009;
+
+    def Atmosphere() { this.SetTime(9); }
+
+    // Equinox, local solar time. The sun moves from east (+X) to west.
+    def SetTime(hour: number, sun: DirectionalLight = null) {
+        var a = (hour-6)*math.Pi/12;
+        this.SunDirection = math.Vec3.Create(math.Cos(a),0.866*math.Sin(a),-0.5*math.Sin(a));
+        if (sun!=null) {
+            var altitude = math.Clamp(this.SunDirection.Y*3,0,1);
+            sun.Direction = this.SunDirection.Scale(-1);
+            sun.Intensity = 5*math.Pow(altitude,0.5);
+            sun.Color = math.Vec3.Create(1,0.32+0.64*altitude,0.1+0.8*altitude);
+        }
+    }
+}
+
 export def Bloom(strength = 0.5, threshold = 1) {
     var e = post.Effect("Glow");
     e.Strength = strength;
@@ -318,6 +513,61 @@ export def ToneMapping(exposure = 1) {
 }
 
 export def FXAA() { return post.Effect("FXAA"); }
+
+export def SSR(strength = 0.45, distance = 20, thickness = 0.18) {
+    var e = post.Effect("SSR");
+    e.Strength = strength;
+    e.Radius = distance;
+    e.Threshold = thickness;
+    return e;
+}
+
+export def MotionBlur(shutter = 0.5, limit = 36) {
+    var e = post.Effect("MotionBlur");
+    e.Strength = shutter;
+    e.Radius = limit;
+    return e;
+}
+
+export def Outline(width = 1, color: math.Vec3 = null) {
+    var e = post.Effect("Outline");
+    e.Radius = width;
+    e.Color = math.Vec3.Zero();
+    if (color!=null) { e.Color = color; }
+    return e;
+}
+
+export def LensFlare(strength = 0.2, threshold = 1) {
+    var e = post.Effect("Flare");
+    e.Strength = strength;
+    e.Threshold = threshold;
+    return e;
+}
+
+export def LensDistortion(distortion = 0.06, dispersion = 0.005) {
+    var e = post.Effect("Lens");
+    e.Strength = distortion;
+    e.Radius = dispersion;
+    return e;
+}
+
+export def AutoExposure(key = 0.18, minimum = 0.25, maximum = 4, speed = 3) {
+    var e = post.Effect("Exposure");
+    e.Exposure = key;
+    e.Minimum = minimum;
+    e.Maximum = maximum;
+    e.Strength = speed;
+    return e;
+}
+
+export def SMAA() { return post.Effect("MorphAA"); }
+
+export def GTAO(radius = 0.5, strength = 1) {
+    var e = post.Effect("GTAO");
+    e.Radius = radius;
+    e.Strength = strength;
+    return e;
+}
 
 export def SSAO(radius = 0.5, strength = 1) {
     var e = post.Effect("AO");
@@ -343,6 +593,8 @@ export def TAA(strength = 0.9) {
 }
 
 export class Scene extend Group {
+    var Sky: Atmosphere;
+    var Fog: Fog;
     var ShadowBudget = 12;
     // One-based active light index. Zero disables the shadow coverage overlay.
     var ShadowDebug = 0;
@@ -423,6 +675,7 @@ export class Skeleton {
 }
 
 export class Mesh extend Group {
+    var Highlighted = false;
     var LastMotionFrame = -1;
     var LastMotionWorld: math.Mat4;
     var LastWeights: Array<number> = [];
@@ -442,10 +695,7 @@ export class Mesh extend Group {
     def Winding(m: math.Mat4) {
         if (this.parityWorld!=m) {
             this.parityWorld = m;
-            var x = m.TransformDirection(math.Vec3.UnitX());
-            var y = m.TransformDirection(math.Vec3.UnitY());
-            var z = m.TransformDirection(math.Vec3.UnitZ());
-            this.parity = math.Sign(x.Cross(y).Dot(z));
+            this.parity = Handedness(m);
         }
         return this.parity;
     }
@@ -579,6 +829,84 @@ export class InstancedMesh extend Mesh {
     }
 }
 
+export def Viewport(width: number, height: number, left = 0, top = 0, pixelsWide = 0, pixelsHigh = 0) {
+    return pick.Viewport(width,height,left,top,pixelsWide,pixelsHigh);
+}
+
+export def ScreenRay(camera: cam.Camera, x: number, y: number, viewport: pick.Viewport) {
+    return pick.Screen(camera,x,y,viewport);
+}
+
+export def Ray(origin: math.Vec3, direction: math.Vec3, near = 0, far = 1e30) {
+    return pick.Ray(origin,direction,near,far);
+}
+
+export class Intersection extend pick.Contact {
+    var Object: Mesh;
+    var Point: math.Vec3;
+    var InstanceId = -1;
+    def Intersection(far: number) { super(far); }
+}
+
+def Handedness(m: math.Mat4) {
+    var x = m.TransformDirection(math.Vec3.UnitX());
+    var y = m.TransformDirection(math.Vec3.UnitY());
+    var z = m.TransformDirection(math.Vec3.UnitZ());
+    return math.Sign(x.Cross(y).Dot(z));
+}
+
+export class Raycaster {
+    private def Test(mesh: Mesh, ray: pick.Ray, hit: Intersection) {
+        var world = mesh.WorldMatrix();
+        if (!ray.Intersects(mesh.BoundsAt(world),hit.Distance)) { return; }
+        var bones: Array<math.Mat4> = [];
+        if (mesh.Skin!=null) {
+            for (var j=0; j<mesh.Skin.Joints.Length; j+=1) {
+                bones.Add(mesh.Skin.Joints[j].WorldMatrix().Mul(mesh.Skin.InverseBind[j]));
+            }
+        }
+        var triangles = pick.Triangles(mesh.Geometry,mesh.FirstIndex,mesh.IndexCount,mesh.Weights,bones);
+        var count = 1;
+        if (mesh is InstancedMesh) { count = (mesh as InstancedMesh).Count(); }
+        for (var i=0; i<count; i+=1) {
+            var instance = -1;
+            var m = world;
+            if (mesh is InstancedMesh) {
+                instance = i;
+                m = world.Mul((mesh as InstancedMesh).GetMatrixAt(i));
+                if (!ray.Intersects(mesh.Geometry.Bounds().Transform(m),hit.Distance)) { continue; }
+            }
+            var winding = Handedness(m);
+            if (winding==0) { continue; }
+            if (mesh.Surface.DoubleSided) { winding = 0; }
+            if (triangles.Trace(ray,m,winding,hit)) {
+                hit.Object = mesh;
+                hit.InstanceId = instance;
+                hit.Point = ray.At(hit.Distance);
+            }
+        }
+    }
+
+    private def Visit(node: Group, ray: pick.Ray, hit: Intersection): void {
+        if (!node.Visible || !node.Pickable || node.Scale.X==0 || node.Scale.Y==0 || node.Scale.Z==0) { return; }
+        if (node is Mesh) { this.Test(node as Mesh,ray,hit); }
+        if (node is LOD) {
+            var distance = node.WorldMatrix().TransformPoint(math.Vec3.Zero()).Sub(ray.Eye).Length();
+            this.Visit((node as LOD).Select(distance),ray,hit);
+            return;
+        }
+        for (var i=0; i<node.ChildCount(); i+=1) { this.Visit(node.Child(i),ray,hit); }
+    }
+
+    def Cast(root: Group, ray: pick.Ray): Intersection {
+        if (ray==null) { return null; }
+        var hit = Intersection(ray.Far);
+        this.Visit(root,ray,hit);
+        if (hit.Object==null) { return null; }
+        return hit;
+    }
+}
+
 // Cameras are resolved against the current node hierarchy, including any transform
 // applied to the model after loading.
 export class GltfModel extend Group {
@@ -653,13 +981,27 @@ def ImportMaterial(assets: gltf.Assets, data: object) {
     m.Thickness = gltf.Number(volume,"thicknessFactor");
     m.AttenuationDistance = gltf.Number(volume,"attenuationDistance");
     m.AttenuationColor = gltf.Vector(volume,"attenuationColor",math.Vec3.One());
-    if (!(json.GetOrDefault(coat,"clearcoatTexture") is null) ||
-        !(json.GetOrDefault(coat,"clearcoatRoughnessTexture") is null) ||
-        !(json.GetOrDefault(coat,"clearcoatNormalTexture") is null) ||
-        !(json.GetOrDefault(transmission,"transmissionTexture") is null) ||
-        !(json.GetOrDefault(volume,"thicknessTexture") is null)) {
-        assets.Warn("Clearcoat, transmission and volume textures are ignored. Only factors are applied.");
-    }
+    m.ClearcoatMap = assets.Texture(coat,"clearcoatTexture");
+    assets.Transform(coat,"clearcoatTexture",m.UV,5);
+    m.ClearcoatRoughnessMap = assets.Texture(coat,"clearcoatRoughnessTexture");
+    assets.Transform(coat,"clearcoatRoughnessTexture",m.UV,6);
+    m.ClearcoatNormalMap = assets.Texture(coat,"clearcoatNormalTexture");
+    assets.Transform(coat,"clearcoatNormalTexture",m.UV,7);
+    m.TransmissionMap = assets.Texture(transmission,"transmissionTexture");
+    assets.Transform(transmission,"transmissionTexture",m.UV,8);
+    m.ThicknessMap = assets.Texture(volume,"thicknessTexture");
+    assets.Transform(volume,"thicknessTexture",m.UV,9);
+    m.ClearcoatNormalScale = gltf.Number(gltf.Object(coat,"clearcoatNormalTexture"),"scale",1);
+    var shine = gltf.Object(ext,"KHR_materials_sheen");
+    m.Sheen = gltf.Vector(shine,"sheenColorFactor",math.Vec3.Zero());
+    m.SheenRoughness = gltf.Number(shine,"sheenRoughnessFactor");
+    var film = gltf.Object(ext,"KHR_materials_iridescence");
+    m.Iridescence = gltf.Number(film,"iridescenceFactor");
+    m.FilmThickness = gltf.Number(film,"iridescenceThicknessMaximum",400);
+    m.FilmIOR = gltf.Number(film,"iridescenceIor",1.3);
+    var brush = gltf.Object(ext,"KHR_materials_anisotropy");
+    m.Anisotropy = gltf.Number(brush,"anisotropyStrength");
+    m.AnisotropyRotation = gltf.Number(brush,"anisotropyRotation");
     var glow = gltf.Object(ext,"KHR_materials_emissive_strength");
     m.Emissive = gltf.Vector(data,"emissiveFactor",math.Vec3.Zero()).Scale(gltf.Number(glow,"emissiveStrength",1));
     m.EmissiveMap = assets.Texture(data,"emissiveTexture");
@@ -941,7 +1283,238 @@ export def LoadGltfAsync(device: render.Device, path: string, sceneIndex = -1) {
     return GltfRequest(device,path,sceneIndex);
 }
 
+export class Primitives extend Group {
+    var Kind: string;
+    var Blend = "alpha";
+    var DepthTest = true;
+    var Soft = false;
+    var Map: render.Texture;
+    var Items: Array<prim.Particle> = [];
+
+    def Primitives(kind: string) {
+        super();
+        if (kind!="points" && kind!="lines" && kind!="sprites") { throw Error("unknown primitive kind"); }
+        this.Kind = kind;
+        this.Pickable = false;
+        this.CastShadow = false;
+    }
+
+    def Clear() { this.Items.SetLength(0); }
+
+    def Point(p: math.Vec3, color: math.Vec3, opacity = 1) {
+        if (this.Kind!="points") { throw Error("expected points"); }
+        var item = prim.Particle(p,color,opacity,0);
+        this.Items.Add(item);
+        return item;
+    }
+
+    def Line(a: math.Vec3, b: math.Vec3, color: math.Vec3, opacity = 1) {
+        if (this.Kind!="lines") { throw Error("expected lines"); }
+        var item = prim.Particle(a,color,opacity,0);
+        item.End = b;
+        this.Items.Add(item);
+        return item;
+    }
+
+    def Sprite(p: math.Vec3, size: number, color: math.Vec3, opacity = 1) {
+        if (this.Kind!="sprites" || size<=0) { throw Error("expected sprites and a positive size"); }
+        var item = prim.Particle(p,color,opacity,size);
+        this.Items.Add(item);
+        return item;
+    }
+
+    def Emit(p: math.Vec3, velocity: math.Vec3, lifetime: number, size: number, color: math.Vec3, opacity = 1) {
+        if (lifetime<=0) { throw Error("expected positive particle lifetime"); }
+        var particle = this.Sprite(p,size,color,opacity);
+        particle.Velocity = velocity;
+        particle.Lifetime = lifetime;
+        return particle;
+    }
+
+    def Update(dt: number, acceleration: math.Vec3 = null) {
+        if (!math.IsFinite(dt) || dt<0) { throw Error("invalid particle timestep"); }
+        var used = 0;
+        for (var i=0; i<this.Items.Length; i+=1) {
+            var p = this.Items[i];
+            if (p.Lifetime>0) {
+                p.Age += dt;
+                if (p.Age>=p.Lifetime) { continue; }
+                p.Position = p.Position.Add(p.Velocity.Scale(dt));
+                if (acceleration!=null) {
+                    p.Position = p.Position.Add(acceleration.Scale(0.5*dt*dt));
+                    p.Velocity = p.Velocity.Add(acceleration.Scale(dt));
+                }
+            }
+            this.Items[used] = p;
+            used += 1;
+        }
+        this.Items.SetLength(used);
+    }
+}
+
+// Helpers are updated from the current world matrices, including animated joints.
+// The source hierarchy is independent of the group containing the helper.
+export class Helpers extend Primitives {
+    var Root: Group;
+    var Axes = true;
+    var Cameras = true;
+    var Lights = true;
+    var Bones = true;
+    var AxisSize = 1;
+    var CameraDepth = 3;
+    var LightSize = 0.35;
+    var CameraRef: cam.Camera;
+    var Selection: Mesh;
+    private var inverse: math.Mat4;
+    private var visited: Array<Skeleton> = [];
+
+    def Helpers(root: Group) {
+        super("lines");
+        this.Root = root;
+        this.DepthTest = false;
+    }
+
+    private def Segment(a: math.Vec3, b: math.Vec3, color: math.Vec3) {
+        this.Line(this.inverse.TransformPoint(a),this.inverse.TransformPoint(b),color);
+    }
+
+    private def Box(corners: Array<math.Vec3>, color: math.Vec3) {
+        for (var i=0; i<4; i+=1) {
+            var j = (i+1)%4;
+            this.Segment(corners[i],corners[j],color);
+            this.Segment(corners[i+4],corners[j+4],color);
+            this.Segment(corners[i],corners[i+4],color);
+        }
+    }
+
+    private def Frustum(camera: cam.Camera, aspect: number) {
+        var corners: Array<math.Vec3> = [];
+        var inv = camera.Projection(aspect,true).Mul(camera.View()).Inverse();
+        var forward = camera.Target.Sub(camera.Position).Normalize();
+        for (var i=0; i<4; i+=1) {
+            var x = -1;
+            var y = -1;
+            if (i==1 || i==2) { x = 1; }
+            if (i>=2) { y = 1; }
+            corners.Add(inv.TransformPoint(math.Vec3.Create(x,y,-1)));
+        }
+        var distance = math.Max(0,math.Min(camera.Far,this.CameraDepth)-camera.Near);
+        for (var i=0; i<4; i+=1) {
+            var ray = forward;
+            if (camera.OrthoHeight==0) { ray = corners[i].Sub(camera.Position); }
+            corners.Add(corners[i].Add(ray.Scale(distance/ray.Dot(forward))));
+        }
+        this.Box(corners,math.Vec3.Create(0.1,0.71,1));
+    }
+
+    private def Lamp(light: Light) {
+        var world = light.WorldMatrix();
+        var p = world.TransformPoint(math.Vec3.Zero());
+        var axis = math.Vec3.UnitZ();
+        if (!(light is PointLight)) { axis = world.TransformDirection(light.Direction).Normalize(); }
+        var up = math.Vec3.UnitY();
+        if (math.Abs(axis.Y)>0.95) { up = math.Vec3.UnitX(); }
+        var right = up.Cross(axis).Normalize();
+        up = axis.Cross(right);
+        var center = p;
+        var r = this.LightSize;
+        var color = light.Color;
+        if (light is SpotLight) {
+            center = p.Add(axis.Scale(2*r*math.Cos(light.OuterAngle)));
+            r *= 2*math.Sin(light.OuterAngle);
+        } else if (light is DirectionalLight) {
+            this.Segment(p,p.Add(axis.Scale(2*r)),color);
+        }
+        for (var i=0; i<24; i+=1) {
+            var a = math.Tau*i/24;
+            var b = math.Tau*(i+1)/24;
+            var start = center.Add(right.Scale(r*math.Cos(a))).Add(up.Scale(r*math.Sin(a)));
+            var end = center.Add(right.Scale(r*math.Cos(b))).Add(up.Scale(r*math.Sin(b)));
+            this.Segment(start,end,color);
+            if (light is PointLight) {
+                this.Segment(p.Add(axis.Scale(r*math.Cos(a))).Add(up.Scale(r*math.Sin(a))),
+                             p.Add(axis.Scale(r*math.Cos(b))).Add(up.Scale(r*math.Sin(b))),color);
+            } else if (i%6==0) {
+                if (light is SpotLight) { this.Segment(p,start,color); }
+                else { this.Segment(start,start.Add(axis.Scale(2*r)),color); }
+            }
+        }
+    }
+
+    private def Rig(skin: Skeleton) {
+        if (this.visited.Contains(skin)) { return; }
+        this.visited.Add(skin);
+        var color = math.Vec3.Create(0.02,1.8,1.3);
+        for (var i=0; i<skin.Joints.Length; i+=1) {
+            var joint = skin.Joints[i];
+            var p = joint.WorldMatrix().TransformPoint(math.Vec3.Zero());
+            var parent = joint.Parent();
+            while (parent!=null && !skin.Joints.Contains(parent)) { parent = parent.Parent(); }
+            if (parent!=null) {
+                var q = parent.WorldMatrix().TransformPoint(math.Vec3.Zero());
+                var length = p.Sub(q).Length();
+                if (length>0) {
+                    var axis = p.Sub(q).Normalize();
+                    var basis = math.Vec3.UnitZ();
+                    if (math.Abs(axis.Z)>0.95) { basis = math.Vec3.UnitX(); }
+                    var offset = axis.Cross(basis).Normalize().Scale(length*0.09);
+                    var mid = q.Add(p.Sub(q).Scale(0.25));
+                    this.Segment(q,mid.Add(offset),color);
+                    this.Segment(p,mid.Add(offset),color);
+                    this.Segment(q,mid.Sub(offset),color);
+                    this.Segment(p,mid.Sub(offset),color);
+                }
+            }
+            var r = this.AxisSize*0.03;
+            var dx = math.Vec3.UnitX().Scale(r);
+            var dy = math.Vec3.UnitY().Scale(r);
+            this.Segment(p.Sub(dx),p.Add(dx),color);
+            this.Segment(p.Sub(dy),p.Add(dy),color);
+        }
+    }
+
+    private def Inspect(node: Group, aspect: number): void {
+        if (!node.Visible || node is Helpers) { return; }
+        if (this.Lights && node is Light) { this.Lamp(node as Light); }
+        if (this.Cameras && node is GltfModel) {
+            var model = node as GltfModel;
+            for (var i=0; i<model.CameraNodes.Length; i+=1) { this.Frustum(model.Camera(i),aspect); }
+        }
+        if (this.Bones && node is Mesh) {
+            var skin = (node as Mesh).Skin;
+            if (skin!=null) { this.Rig(skin); }
+        }
+        for (var i=0; i<node.ChildCount(); i+=1) { this.Inspect(node.Child(i),aspect); }
+    }
+
+    def Rebuild(aspect: number) {
+        this.Clear();
+        this.inverse = this.WorldMatrix().Inverse();
+        this.visited.SetLength(0);
+        if (this.Axes) {
+            var m = this.Root.WorldMatrix();
+            var o = m.TransformPoint(math.Vec3.Zero());
+            this.Segment(o,m.TransformPoint(math.Vec3.UnitX().Scale(this.AxisSize)),math.Vec3.Create(1,0.06,0.03));
+            this.Segment(o,m.TransformPoint(math.Vec3.UnitY().Scale(this.AxisSize)),math.Vec3.Create(0.12,1,0.25));
+            this.Segment(o,m.TransformPoint(math.Vec3.UnitZ().Scale(this.AxisSize)),math.Vec3.Create(0.02,0.38,1));
+        }
+        if (this.Selection!=null) {
+            var box = this.Selection.BoundsAt(this.Selection.WorldMatrix());
+            var a = box.Min;
+            var b = box.Max;
+            var corners: Array<math.Vec3> = [a,math.Vec3.Create(b.X,a.Y,a.Z),math.Vec3.Create(b.X,b.Y,a.Z),
+                math.Vec3.Create(a.X,b.Y,a.Z),math.Vec3.Create(a.X,a.Y,b.Z),math.Vec3.Create(b.X,a.Y,b.Z),
+                b,math.Vec3.Create(a.X,b.Y,b.Z)];
+            this.Box(corners,math.Vec3.Create(1,0.76,0.15));
+        }
+        if (this.Cameras && this.CameraRef!=null) { this.Frustum(this.CameraRef,aspect); }
+        if (this.Bones || this.Cameras || this.Lights) { this.Inspect(this.Root,aspect); }
+    }
+}
+
 class DrawItem {
+    var Batch: Primitives;
+    var Index: number;
     var Glass: bool;
     var Caster: bool;
     var Bounds: spatial.Bounds;
@@ -950,19 +1523,25 @@ class DrawItem {
     var Receive: bool;
     var Z: number;
     def DrawItem(item: Mesh, world: math.Mat4, receive: bool, caster: bool) {
+        this.World = world;
+        if (item==null) { return; }
         this.Glass = item.Surface is StandardMaterial && !item.Surface.Unlit &&
                      (item.Surface as StandardMaterial).Transmission>0;
         this.Caster = !this.Glass && caster && item.Surface.AlphaMode!="BLEND";
         if (item.FrustumCulled) { this.Bounds = item.BoundsAt(world); }
-        this.Item = item; this.World = world; this.Receive = receive;
+        this.Item = item; this.Receive = receive;
     }
 }
 
 var renderSerial = 0;
 
 export class Renderer {
+    private var mirror: lighting.Buffer;
+    private var packs: Array<lighting.OpticalMaps> = [];
+    private var air: render.Uniform;
     private var glass: Array<DrawItem> = [];
     private var queue: Array<DrawItem> = [];
+    private var primitives: prim.Pass;
     var WorldUpdates: number;
     var Culled: number;
     var ShadowCulled: number;
@@ -1005,6 +1584,7 @@ export class Renderer {
     def Renderer(device: render.Device, shaders = "src/shaders") {
         lighting.RequireBackend(device.GetBackend());
         this.device = device;
+        this.air = render.Uniform.Create(device,"u_rkAir","Vec4",6);
         this.settings = render.Uniform.Create(device,"u_rkScene","Vec4");
         this.deform = render.Uniform.Create(device,"u_rkDeform","Vec4");
         this.bones = render.Uniform.Create(device,"s_rkBones","Sampler");
@@ -1014,6 +1594,7 @@ export class Renderer {
         this.homogeneous = device.GetCapabilities().HomogeneousDepth;
         this.basic = lighting.Surface(device,shaders,"Basic");
         this.effects = lighting.Lighting(device,shaders);
+        this.primitives = prim.Pass(device,shaders);
         this.composer = post.Composer(device,shaders);
         this.oldMVP = render.Uniform.Create(device,"u_rkOldMVP","Mat4");
         this.oldDepth = render.Uniform.Create(device,"u_rkOldDepth","Vec4");
@@ -1021,8 +1602,8 @@ export class Renderer {
         this.oldBones = render.Uniform.Create(device,"s_rkOldBones","Sampler");
         this.velocity = render.Uniform.Create(device,"u_rkVelocity","Vec4");
         this.shadows = shadow.System(device,shaders);
-        this.uvRows = render.Uniform.Create(device,"u_rkUV","Vec4",10);
-        this.layers = render.Uniform.Create(device,"u_rkLayers","Vec4",3);
+        this.uvRows = render.Uniform.Create(device,"u_rkUV","Vec4",20);
+        this.layers = render.Uniform.Create(device,"u_rkLayers","Vec4",6);
         this.flags = render.Uniform.Create(device,"u_rkFlags","Vec4");
         this.normal = render.Uniform.Create(device, "u_rkNormal", "Mat4");
         this.color = render.Uniform.Create(device, "u_rkColor", "Vec4");
@@ -1096,7 +1677,7 @@ export class Renderer {
         return valid;
     }
 
-    private def DrawMesh(mesh: Mesh, world: math.Mat4, depth: bool, receive: bool, auxiliary = 0) {
+    private def DrawMesh(mesh: Mesh, world: math.Mat4, depth: bool, receive: bool, auxiliary = 0, clipSide = 0) {
         var d = this.device;
         var mat = mesh.Surface;
         var blend = mat.AlphaMode == "BLEND";
@@ -1110,6 +1691,13 @@ export class Renderer {
         if (mat.DoubleSided) { winding *= 2; }
         var receiver = 0;
         if (receive) { receiver = 1; }
+        if (auxiliary==3) {
+            if (mesh.Highlighted) { receiver = 1; }
+            if (mat is StandardMaterial && !(mat is MirrorMaterial) && !mat.Unlit) {
+                var roughness = math.Clamp((mat as StandardMaterial).Roughness,0,1);
+                clipSide = (1-roughness)*(1-roughness);
+            }
+        }
         var map = mat.Map;
         if (map == null) { map = this.white; }
         var c = mat.Color;
@@ -1118,7 +1706,7 @@ export class Renderer {
         this.BindDeformation(mesh,world);
         world.WriteToBuffer(this.matrix);
         d.SetTransform(this.matrix);
-        d.SetUniform(this.flags,[cutoff,winding,receiver,0]);
+        d.SetUniform(this.flags,[cutoff,winding,receiver,clipSide]);
         d.SetUniform(this.uvRows,mat.UV);
         d.SetUniform(this.color,[c.X,c.Y,c.Z,mat.Opacity]);
         d.SetTexture(0,this.sampler,map);
@@ -1136,7 +1724,8 @@ export class Renderer {
             if (auxiliary==2) {
                 this.composer.Velocity.Bind(skin,false,instanced);
                 valid = this.BindMotion(mesh,world);
-            } else { this.composer.Geometry.Bind(skin,false,instanced); }
+            } else if (auxiliary==3) { this.composer.MaskPass.Bind(skin,false,instanced); }
+            else { this.composer.Geometry.Bind(skin,false,instanced); }
             if (instanced) {
                 var batch = mesh as InstancedMesh;
                 if (auxiliary==2) { batch.SubmitMotion(d,valid); }
@@ -1154,16 +1743,47 @@ export class Renderer {
                 screen = 1;
                 d.SetTexture(7,this.deltas,this.snapshot);
             }
+            var emissionMap = pbr.EmissiveMap;
+            var tile = 0;
+            var coatNormal = 0;
+            if (pbr.ClearcoatNormalMap!=null) { coatNormal = pbr.ClearcoatNormalScale; }
+            for (var i=0; i<this.packs.Length; i+=1) {
+                if ((this.packs[i].Owner as StandardMaterial)==pbr) {
+                    emissionMap = this.packs[i].Atlas.Texture;
+                    tile = emissionMap.Width/3;
+                    break;
+                }
+            }
+            var reflection = 0;
+            var waves = 0;
+            var phase = 0;
+            if (pbr is MirrorMaterial) {
+                if (tile>0 || pbr.EmissiveMap!=null) { throw Error("mirror reserves the layer texture"); }
+                var mirror = pbr as MirrorMaterial;
+                emissionMap = this.mirror.Texture;
+                reflection = mirror.Reflectivity;
+                if (pbr is WaterMaterial) { reflection = -reflection; }
+                waves = mirror.WaveStrength;
+                phase = mirror.Time;
+            }
             d.SetUniform(this.layers,[pbr.Clearcoat,pbr.ClearcoatRoughness,pbr.Transmission,pbr.IOR,
-                tint.X,tint.Y,tint.Z,pbr.AttenuationDistance,pbr.Thickness,screen,0,0]);
+                tint.X,tint.Y,tint.Z,pbr.AttenuationDistance,pbr.Thickness,screen,tile,coatNormal,
+                pbr.Anisotropy,pbr.AnisotropyRotation,pbr.Iridescence,pbr.FilmThickness,
+                pbr.Sheen.X,pbr.Sheen.Y,pbr.Sheen.Z,pbr.SheenRoughness,pbr.FilmIOR,reflection,waves,phase]);
             if (pbr.NormalMap == null) { strength = 0; }
             d.SetUniform(this.surface,[pbr.Metalness,pbr.Emission,pbr.Roughness,strength]);
             this.effects.BindStandard(this.white,pbr.OrmMap,pbr.NormalMap,pbr.OcclusionMap,
-                pbr.EmissiveMap,pbr.Emissive,pbr.OcclusionStrength,blend,skin,instanced);
+                emissionMap,pbr.Emissive,pbr.OcclusionStrength,blend,skin,instanced);
         } else {
             var unlit = 0;
             if (mat.Unlit) { unlit = 1; }
-            d.SetUniform(this.surface,[mat.Gloss,mat.Emission,unlit,0]);
+            var steps = 0;
+            if (mat is ToonMaterial) {
+                steps = (mat as ToonMaterial).Steps;
+                if (steps<2 || steps!=math.Floor(steps)) { throw Error("invalid toon steps"); }
+            }
+            if (mat is MatcapMaterial) { unlit = 2; }
+            d.SetUniform(this.surface,[mat.Gloss,mat.Emission,unlit,steps]);
             if (mat is ShaderMaterial) { (mat as ShaderMaterial).Bind(skin,instanced); }
             else { this.basic.Bind(skin,blend,instanced); }
         }
@@ -1176,22 +1796,111 @@ export class Renderer {
         var d = this.device;
         var buffer = this.composer.NormalDepth;
         if (mode==2) { buffer = this.composer.Motion; }
+        if (mode==3) { buffer = this.composer.Mask; }
         d.BeginPass(buffer.Target,{Color:[0,0,0,0],Depth:1});
         try {
             d.SetViewTransform(this.view,this.composer.Projection);
             for (var i=0; i<items.Length; i+=1) {
                 var draw = items[i];
-                if (draw.Item.Surface.AlphaMode=="BLEND") { continue; }
+                if (draw.Batch!=null || draw.Item.Surface.AlphaMode=="BLEND") { continue; }
                 if (draw.Bounds!=null && !frustum.Intersects(draw.Bounds)) { continue; }
                 this.DrawMesh(draw.Item,draw.World,false,false,mode);
             }
         } finally { d.EndPass(); }
     }
 
+    private def DrawBatch(draw: DrawItem, bytes: ByteBuffer, count: number) {
+        var batch = draw.Batch;
+        var map = batch.Map;
+        if (map==null) { map = this.white; }
+        this.primitives.Draw(batch.Kind,batch.Blend,batch.DepthTest,batch.Soft,map,draw.World,count,bytes);
+        this.DrawCalls += 1;
+    }
+
+    // Stable merge sort shares a single depth order between transparent meshes
+    // and individual primitives. Only adjacent entries from one batch can merge.
+    private def DrawTransparent() {
+        if (this.queue.Length==0) { return; }
+        var additive = true;
+        for (var i=0; i<this.queue.Length; i+=1) {
+            var item = this.queue[i];
+            if (item.Batch==null || item.Batch.Blend!="additive") { additive = false; break; }
+        }
+        // Pure additive passes commute. Keep them as batches without allocating
+        // a draw item or transforming the center of every star and particle.
+        if (additive) {
+            for (var i=0; i<this.queue.Length; i+=1) {
+                var item = this.queue[i];
+                var count = item.Batch.Items.Length;
+                var bytes = ByteBuffer(count*48);
+                for (var j=0; j<count; j+=1) { item.Batch.Items[j].Pack(bytes,j*48); }
+                this.DrawBatch(item,bytes,count);
+            }
+            return;
+        }
+        var sorted: Array<DrawItem> = [];
+        for (var i=0; i<this.queue.Length; i+=1) {
+            var item = this.queue[i];
+            var batch = item.Batch;
+            if (batch==null) { sorted.Add(item); continue; }
+            var view = this.view.Mul(item.World);
+            for (var j=0; j<batch.Items.Length; j+=1) {
+                var entry = DrawItem(null,item.World,false,false);
+                entry.Batch = batch;
+                entry.Index = j;
+                var p = batch.Items[j];
+                var center = p.Position;
+                if (batch.Kind=="lines") { center = center.Add(p.End).Scale(0.5); }
+                entry.Z = view.TransformPoint(center).Z;
+                sorted.Add(entry);
+            }
+        }
+        var n = sorted.Length;
+        var scratch: Array<DrawItem> = [];
+        scratch.SetLength(n);
+        for (var width=1; width<n; width*=2) {
+            for (var start=0; start<n; start+=width*2) {
+                var mid = math.Min(n,start+width);
+                var limit = math.Min(n,mid+width);
+                var a = start;
+                var b = mid;
+                for (var j=start; j<limit; j+=1) {
+                    if (a<mid && (b>=limit || sorted[a].Z<=sorted[b].Z)) {
+                        scratch[j] = sorted[a];
+                        a += 1;
+                    } else {
+                        scratch[j] = sorted[b];
+                        b += 1;
+                    }
+                }
+            }
+            var swap = sorted;
+            sorted = scratch;
+            scratch = swap;
+        }
+        var first = 0;
+        while (first<n) {
+            var draw = sorted[first];
+            var batch = draw.Batch;
+            if (batch==null) {
+                this.DrawMesh(draw.Item,draw.World,false,draw.Receive);
+                first += 1;
+                continue;
+            }
+            var next = first+1;
+            while (next<n && sorted[next].Batch==batch) { next += 1; }
+            var bytes = ByteBuffer((next-first)*48);
+            for (var j=first; j<next; j+=1) { batch.Items[sorted[j].Index].Pack(bytes,48*(j-first)); }
+            this.DrawBatch(draw,bytes,next-first);
+            first = next;
+        }
+    }
+
     private def Submit(items: Array<DrawItem>, frustum: spatial.Frustum, depth: bool) {
         for (var i=0; i<items.Length; i+=1) {
             var draw = items[i];
             if (depth && !draw.Caster) { continue; }
+            if (draw.Batch!=null) { this.queue.Add(draw); continue; }
             if (draw.Bounds!=null && !frustum.Intersects(draw.Bounds)) {
                 if (depth) { this.ShadowCulled += 1; }
                 else { this.Culled += 1; }
@@ -1199,10 +1908,13 @@ export class Renderer {
             }
             if (!depth && draw.Item.Surface.AlphaMode=="BLEND") {
                 draw.Z = this.view.Mul(draw.World).Get(2,3);
-                var j = this.queue.Length;
-                while (j>0 && this.queue[j-1].Z>draw.Z) { j -= 1; }
-                this.queue.Insert(j,draw);
-            } else if (!depth && draw.Glass) { this.glass.Add(draw); }
+                this.queue.Add(draw);
+            } else if (!depth && draw.Glass) {
+                draw.Z = this.view.Mul(draw.World).Get(2,3);
+                var j = this.glass.Length;
+                while (j>0 && this.glass[j-1].Z>draw.Z) { j-=1; }
+                this.glass.Insert(j,draw);
+            }
             else { this.DrawMesh(draw.Item,draw.World,depth,draw.Receive); }
         }
     }
@@ -1217,6 +1929,12 @@ export class Renderer {
         if (node.WorldVersion!=version) { this.WorldUpdates += 1; }
         cast = cast && node.CastShadow;
         receive = receive && node.ReceiveShadow;
+        if (node is Helpers) { (node as Helpers).Rebuild(aspect); }
+        if (node is Primitives && (node as Primitives).Items.Length>0) {
+            var entry = DrawItem(null,world,false,false);
+            entry.Batch = node as Primitives;
+            items.Add(entry);
+        }
         if (node is Mesh) { items.Add(DrawItem(node as Mesh,world,receive,cast)); }
         if (node is LOD) {
             var distance = world.TransformPoint(math.Vec3.Zero()).Sub(camera.Position).Length();
@@ -1233,12 +1951,137 @@ export class Renderer {
                 var axis = world.TransformDirection(light.Direction);
                 if (kind==1) { axis = math.Vec3.UnitZ(); }
                 if (axis.Length()<0.000001) { throw Error("degenerate light direction"); }
-                this.shadows.Add(kind,world.TransformPoint(math.Vec3.Zero()),axis.Normalize(),
-                                 light.Color,light.Intensity,light.Range,light.InnerAngle,light.OuterAngle,
-                                 light.Shadow,camera,aspect);
+                var pos = world.TransformPoint(math.Vec3.Zero());
+                var extent = light.Range;
+                var side = math.Vec3.Zero();
+                if (light is HemisphereLight) {
+                    kind = 3;
+                    pos = (light as HemisphereLight).Ground;
+                }
+                if (light is RectAreaLight) {
+                    kind = 4;
+                    var rect = light as RectAreaLight;
+                    if (rect.Width<=0 || rect.Height<=0) { throw Error("invalid light dimensions"); }
+                    var right = math.Vec3.UnitX();
+                    if (math.Abs(light.Direction.Normalize().X)>0.99) { right = math.Vec3.UnitZ(); }
+                    side = world.TransformDirection(right);
+                    side = side.Sub(axis.Scale(side.Dot(axis)/axis.Dot(axis))).Normalize().Scale(rect.Width);
+                    extent = rect.Height;
+                }
+                if (kind>=3 && light.Shadow!=null) { throw Error("hemisphere and area lights have no shadow maps"); }
+                this.shadows.Add(kind,pos,axis.Normalize(),
+                                 light.Color,light.Intensity,extent,light.InnerAngle,light.OuterAngle,
+                                 light.Shadow,camera,aspect,side);
             }
         }
         for (var i=0; i<node.ChildCount(); i+=1) { this.Collect(node.Child(i),world,camera,aspect,items,cast,receive); }
+    }
+
+    // Reuse immutable glTF textures across instances and release unused packs.
+    private def PrepareMaps(items: Array<DrawItem>) {
+        for (var i=0; i<this.packs.Length; i+=1) { this.packs[i].Used = false; }
+        for (var i=0; i<items.Length; i+=1) {
+            var mesh = items[i].Item;
+            if (mesh==null || !(mesh.Surface is StandardMaterial)) { continue; }
+            var m = mesh.Surface as StandardMaterial;
+            if (m.ClearcoatMap==null && m.ClearcoatNormalMap==null && m.ClearcoatRoughnessMap==null &&
+                m.TransmissionMap==null && m.ThicknessMap==null) { continue; }
+            var inputs: Array<render.Texture> = [m.EmissiveMap,m.ClearcoatMap,m.ClearcoatRoughnessMap,
+                m.ClearcoatNormalMap,m.TransmissionMap,m.ThicknessMap];
+            var found = false;
+            for (var j=0; j<this.packs.Length; j+=1) {
+                var pack = this.packs[j];
+                if ((pack.Owner as StandardMaterial)==m && pack.Matches(inputs,m.LayerRevision)) { pack.Used = true; found = true; break; }
+            }
+            if (!found) { this.packs.Add(this.effects.Pack(m,inputs,this.white,m.LayerRevision)); }
+        }
+        for (var i=this.packs.Length-1; i>=0; i-=1) {
+            if (!this.packs[i].Used) { this.packs[i].Atlas.Dispose(); this.packs.RemoveAt(i); }
+        }
+    }
+
+    private def Air(scene: Scene, camera: cam.Camera, linear: number) {
+        if (scene.Fog==null && scene.Sky==null) {
+            var empty: Array<number> = [];
+            empty.SetLength(24);
+            return empty;
+        }
+        var mode = 0;
+        var f = scene.Fog;
+        if (f==null) { f = Fog(); }
+        else {
+            if (f.Mode=="linear") { mode = 1; }
+            else if (f.Mode=="exp2") { mode = 2; }
+            else if (f.Mode=="height") { mode = 3; }
+            else { throw Error("unknown fog mode"); }
+            if (f.Far<=f.Near || f.Density<0 || f.Falloff<0 || f.Scattering<0) { throw Error("invalid fog"); }
+        }
+        var sky = scene.Sky;
+        if (sky==null) { sky = Atmosphere(); sky.Intensity = 0; }
+        if (sky.SunDirection.Length()<0.00001 || sky.Intensity<0 || sky.Turbidity<0 ||
+            sky.Rayleigh<0 || sky.Mie<0 || sky.SunRadius<=0) { throw Error("invalid atmosphere"); }
+        var s = sky.SunDirection.Normalize();
+        var p = camera.Position;
+        var values: Array<number> = [p.X,p.Y,p.Z,mode, f.Color.X,f.Color.Y,f.Color.Z,f.Density,
+            f.Near,f.Far,f.Height,f.Falloff, s.X,s.Y,s.Z,sky.Intensity, sky.Turbidity,sky.Rayleigh,sky.Mie,sky.SunRadius,
+            f.Scattering,linear,camera.Far,camera.OrthoHeight];
+        return values;
+    }
+
+    private def Reflect(scene: Scene, camera: cam.Camera, items: Array<DrawItem>, w: number, h: number) {
+        var found = false;
+        var level = 0;
+        for (var i=0; i<items.Length; i+=1) {
+            var entry = items[i];
+            if (entry.Item==null || !(entry.Item.Surface is MirrorMaterial)) { continue; }
+            var y = entry.World.Get(1,3);
+            if (found && math.Abs(y-level)>0.0001) { throw Error("mirrors must share a height"); }
+            level = y;
+            found = true;
+        }
+        if (this.mirror!=null && (!found || this.mirror.Texture.Width!=w || this.mirror.Texture.Height!=h)) {
+            this.mirror.Dispose();
+            this.mirror = null;
+        }
+        if (!found) { return; }
+        var d = this.device;
+        if (this.mirror==null) { this.mirror = lighting.Buffer(d,w,h,true); }
+        var c = cam.Camera();
+        var p = camera.Position;
+        var t = camera.Target;
+        c.Position = math.Vec3.Create(p.X,2*level-p.Y,p.Z);
+        c.Target = math.Vec3.Create(t.X,2*level-t.Y,t.Z);
+        c.Up = math.Vec3.Create(camera.Up.X,-camera.Up.Y,camera.Up.Z);
+        c.OrthoHeight = camera.OrthoHeight;
+        var view = c.View();
+        var projection = this.composer.Projection;
+        var frustum = spatial.Frustum(projection.Mul(view),this.homogeneous);
+        var air = this.Air(scene,c,1);
+        air[22] = level;
+        var side = 1;
+        if (p.Y<level) { side = -1; }
+        var perspective = 1;
+        var eye = c.Position;
+        if (c.OrthoHeight>0) { perspective = 0; eye = eye.Sub(c.Target).Normalize(); }
+        var env = 0;
+        if (scene.Environment!=null) { env = 1; }
+        d.BeginPass(this.mirror.Target,{Color:scene.Background,Depth:1});
+        try {
+            d.SetViewTransform(view,projection);
+            d.SetUniform(this.air,air);
+            if (scene.Sky!=null) { this.effects.Atmosphere(); }
+            else { this.effects.Sky(scene.BackgroundMap,scene.BackgroundRotation,scene.BackgroundIntensity,1); }
+            this.shadows.Bind(c,0);
+            d.SetUniform(this.settings,[1,scene.EnvironmentIntensity,scene.EnvironmentRotation/math.Tau,env]);
+            d.SetUniform(this.eye,[eye.X,eye.Y,eye.Z,perspective]);
+            for (var i=0; i<items.Length; i+=1) {
+                var draw = items[i];
+                if (draw.Item==null || draw.Glass || draw.Item.Surface is MirrorMaterial ||
+                    draw.Item.Surface.AlphaMode=="BLEND") { continue; }
+                if (draw.Bounds!=null && !frustum.Intersects(draw.Bounds)) { continue; }
+                this.DrawMesh(draw.Item,draw.World,false,draw.Receive,0,side);
+            }
+        } finally { d.EndPass(); }
     }
 
     // Caller owns the frame, so multiple views and UI passes can be composed.
@@ -1272,6 +2115,7 @@ export class Renderer {
         this.WorldUpdates = 0;
         var items: Array<DrawItem> = [];
         this.Collect(scene,null,camera,aspect,items,true,true);
+        this.PrepareMaps(items);
         var refract = false;
         for (var i=0; i<items.Length; i+=1) {
             if (items[i].Glass) { refract = true; break; }
@@ -1291,36 +2135,41 @@ export class Renderer {
             finally { d.EndPass(); }
         }
         var frustum = spatial.Frustum(projection.Mul(this.view),this.homogeneous);
+        this.Reflect(scene,camera,items,w,h);
         if (this.composer.NeedGeometry) { this.GeometryPass(items,frustum,1); }
         if (this.composer.NeedMotion) { this.GeometryPass(items,frustum,2); }
+        if (this.composer.Mask!=null && linear==1) { this.GeometryPass(items,frustum,3); }
         var settings: Array<number> = [linear,scene.EnvironmentIntensity,scene.EnvironmentRotation/math.Tau,hasEnvironment];
+        var air = this.Air(scene,camera,linear);
         var cameraEye: Array<number> = [eye.X,eye.Y,eye.Z,perspective];
         try {
             d.BeginPass(destination, {Color: scene.Background, Depth: 1});
             try {
                 d.SetViewTransform(this.view,this.composer.Projection);
-                this.effects.Sky(scene.BackgroundMap,scene.BackgroundRotation,scene.BackgroundIntensity,linear);
+                d.SetUniform(this.air,air);
+                if (scene.Sky!=null) { this.effects.Atmosphere(); }
+                else { this.effects.Sky(scene.BackgroundMap,scene.BackgroundRotation,scene.BackgroundIntensity,linear); }
                 this.shadows.Bind(camera,scene.ShadowDebug);
                 d.SetUniform(this.settings,settings);
                 d.SetUniform(this.eye,cameraEye);
                 this.Submit(items,frustum,false);
             } finally { d.EndPass(); }
-            if (this.glass.Length>0 || this.queue.Length>0) {
+            // Snapshot after each layer so nearer glass can refract farther glass.
+            var count = this.glass.Length;
+            if (this.queue.Length>0) { count += 1; }
+            for (var i=0; i<count; i+=1) {
                 if (refract) { this.snapshot = this.composer.Snapshot(); }
                 d.BeginPass(destination);
                 try {
                     d.SetViewTransform(this.view,this.composer.Projection);
+                    d.SetUniform(this.air,air);
                     this.shadows.Bind(camera,scene.ShadowDebug);
                     d.SetUniform(this.settings,settings);
                     d.SetUniform(this.eye,cameraEye);
-                    for (var i=0; i<this.glass.Length; i+=1) {
+                    if (i<this.glass.Length) {
                         var draw = this.glass[i];
                         this.DrawMesh(draw.Item,draw.World,false,draw.Receive);
-                    }
-                    for (var i=0; i<this.queue.Length; i+=1) {
-                        var draw = this.queue[i];
-                        this.DrawMesh(draw.Item,draw.World,false,draw.Receive);
-                    }
+                    } else { this.DrawTransparent(); }
                 } finally { d.EndPass(); }
             }
         } finally {
@@ -1391,6 +2240,19 @@ export class Application {
     var DeltaTime: number;
     private var clock: time.Clock;
     private var pressed: Array<string> = [];
+    var Events: Array<window.WindowEvent> = [];
+    var Clicked: bool;
+    var PointerX: number;
+    var PointerY: number;
+    private var tracking: bool;
+    private var downX: number;
+    private var downY: number;
+
+    def PointerRay(camera: cam.Camera): pick.Ray {
+        var m = this.Window.GetMetrics();
+        if (m.Minimized || m.WindowWidth<=0 || m.WindowHeight<=0 || m.PixelWidth<=0 || m.PixelHeight<=0) { return null; }
+        return ScreenRay(camera,this.PointerX,this.PointerY,Viewport(m.WindowWidth,m.WindowHeight,0,0,m.PixelWidth,m.PixelHeight));
+    }
 
     def WasPressed(key: string) { return this.pressed.Contains(key); }
 
@@ -1407,18 +2269,49 @@ export class Application {
         }
     }
 
-    def Poll(controls: cam.Orbit = null): bool {
+    def Poll(controls: cam.Orbit = null, viewport: pick.Viewport = null): bool {
         if (!this.Window.IsOpen()) { return false; }
         this.pressed.SetLength(0);
+        this.Events.SetLength(0);
+        this.Clicked = false;
         var e = this.Window.PollEvent();
         while (e != null) {
+            this.Events.Add(e);
             if (e.Type == window.WindowEvent.Kind.Quit) { return false; }
             if (e.Type == window.WindowEvent.Kind.KeyDown) {
                 var key = e as window.KeyEvent;
                 if (key.Key == "Escape") { return false; }
                 if (!key.Repeat) { this.pressed.Add(key.Key); }
             }
-            if (controls != null) { controls.Handle(e, this.Window.GetMetrics().WindowHeight); }
+            if (e.Type==window.WindowEvent.Kind.FocusLost) { this.tracking = false; }
+            if (e is window.MouseEvent && e.Type!=window.WindowEvent.Kind.MouseWheel) {
+                var mouse = e as window.MouseEvent;
+                this.PointerX = mouse.X;
+                this.PointerY = mouse.Y;
+                if (mouse.Type==window.WindowEvent.Kind.MouseDown && mouse.Button==1) {
+                    this.downX = mouse.X; this.downY = mouse.Y;
+                    this.tracking = true;
+                }
+                if (math.Abs(mouse.X-this.downX)>3 || math.Abs(mouse.Y-this.downY)>3) { this.tracking = false; }
+                if (mouse.Type==window.WindowEvent.Kind.MouseUp && mouse.Button==1) {
+                    this.Clicked = this.tracking;
+                    this.tracking = false;
+                }
+            }
+            if (controls!=null) {
+                var height = this.Window.GetMetrics().WindowHeight;
+                var send = true;
+                if (viewport!=null) {
+                    height = viewport.Height;
+                    if (e is window.MouseEvent && (e.Type==window.WindowEvent.Kind.MouseDown ||
+                        e.Type==window.WindowEvent.Kind.MouseWheel)) {
+                        var pointer = e as window.MouseEvent;
+                        send = pointer.X>=viewport.Left && pointer.X<viewport.Left+viewport.Width &&
+                               pointer.Y>=viewport.Top && pointer.Y<viewport.Top+viewport.Height;
+                    }
+                }
+                if (send) { controls.Handle(e,height); }
+            }
             e = this.Window.PollEvent();
         }
         this.DeltaTime = math.Min(this.clock.Tick(),0.1);

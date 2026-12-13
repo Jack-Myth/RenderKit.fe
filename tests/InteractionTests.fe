@@ -1,0 +1,106 @@
+import rk from "../src/RenderKit";
+import math;
+import render;
+import os;
+import stdio;
+
+def Check(ok: bool, label: string) {
+    if (!ok) { throw Error(label); }
+}
+
+def Near(a: number, b: number) { return math.Abs(a-b)<0.0001; }
+
+def Picking() {
+    var view = rk.PerspectiveCamera(90,0.1,20);
+    var retina = rk.Viewport(400,200,0,0,800,400);
+    var a = rk.ScreenRay(view,300,50,retina);
+    var b = rk.ScreenRay(view,600,100,rk.Viewport(800,400));
+    Check(a.Direction.Sub(b.Direction).Length()<0.0001,"logical and physical pixels");
+    Check(Near(a.Direction.X,2/3) && Near(a.Direction.Y,1/3),"perspective axis");
+    var region = rk.Viewport(200,200,40,60,800,400);
+    Check(rk.ScreenRay(view,190,110,region).Direction.Sub(b.Direction).Length()<0.0001,"offscreen viewport");
+    Check(rk.ScreenRay(view,240,75,region)==null && rk.ScreenRay(view,39,100,region)==null,"outside viewport");
+    var ortho = rk.OrthographicCamera(2,0,10);
+    var ray = rk.ScreenRay(ortho,200,100,retina);
+    var off = rk.ScreenRay(ortho,250,50,retina);
+    Check(Near(off.Origin.X,0.5) && Near(off.Origin.Y,0.5) && Near(off.Direction.Z,-1),"parallel rays");
+    var caster = rk.Raycaster();
+    var scene = rk.Scene();
+    var m = rk.Material();
+    m.DoubleSided = false;
+    var plane = rk.Mesh(rk.PlaneGeometry(2,2),m);
+    scene.Add(plane);
+    var hit = caster.Cast(scene,off);
+    Check(hit.Object==plane && hit.FaceIndex==1 && hit.InstanceId==-1,"face and identity");
+    Check(Near(hit.Distance,5) && Near(hit.Point.Z,0) && Near(hit.Normal.Z,1),"world contact");
+    Check(Near(hit.UV.X,0.75) && Near(hit.UV.Y,0.25),"interpolated UV");
+    plane.IndexCount = 3;
+    Check(caster.Cast(scene,off)==null,"mesh index range");
+    plane.IndexCount = -1;
+    var batch = rk.InstancedMesh(rk.BoxGeometry(),m,3);
+    var group = rk.Group();
+    group.Position = math.Vec3.Create(2,0,1);
+    group.Add(batch);
+    scene.Add(group);
+    batch.SetMatrixAt(1,math.Mat4.Translate(math.Vec3.Create(-2,0,1)).Mul(math.Mat4.Scale(math.Vec3.Create(-1,2,2))));
+    batch.SetMatrixAt(2,math.Mat4.Translate(math.Vec3.Create(-2,0,0)));
+    hit = caster.Cast(scene,ray);
+    Check(hit.Object==batch && hit.InstanceId==1 && Near(hit.Distance,2),"nearest mirrored instance");
+    batch.SetMatrixAt(1,math.Mat4.Identity());
+    Check(caster.Cast(scene,ray).InstanceId==2,"edited instance");
+    group.Visible = false;
+    Check(caster.Cast(scene,ray).Object==plane,"hidden group");
+    group.Visible = true;
+    group.Pickable = false;
+    Check(caster.Cast(scene,ray).Object==plane,"excluded subtree");
+    view.Far = 4;
+    Check(caster.Cast(scene,rk.ScreenRay(view,200,100,retina))==null,"clip distance");
+    Check(caster.Cast(scene,rk.Ray(math.Vec3.Create(0,0,-2),math.Vec3.UnitZ()))==null,"backface");
+    m.DoubleSided = true;
+    Check(caster.Cast(scene,rk.Ray(math.Vec3.Create(0,0,-2),math.Vec3.UnitZ())).Object==plane,"double sided");
+}
+
+def Draw(app: rk.Application, scene: rk.Scene, t: render.RenderTarget, channel: number) {
+    app.Device.BeginFrame();
+    try { app.Graphics.Render(scene,rk.OrthographicCamera(2),t); }
+    finally { app.Device.EndFrame(); }
+    if (app.Device.GetBackend()!="noop") { Check(t.ReadImage().GetPixel(32,32)[channel]>240,"live shader output"); }
+}
+
+def Reload(app: rk.Application) {
+    stdio.IO.CreateDirectories(".work");
+    var path = ".work/LiveTest-"+app.Device.GetBackend()+".hlsl";
+    var head = "float4 main(float4 p:SV_POSITION):SV_TARGET {\n";
+    var red = head+"return float4(1,0,0,1); }";
+    var green = head+"return float4(0,1,0,1); }";
+    stdio.IO.WriteAllText(path,red);
+    var mat = rk.WatchFragment(app.Device,path);
+    mat.ReloadInterval = 0;
+    var scene = rk.Scene();
+    var batch = rk.InstancedMesh(rk.PlaneGeometry(),mat,1);
+    scene.Add(batch);
+    var t = render.RenderTarget.Create(app.Device,64,64);
+    Draw(app,scene,t,0);
+    stdio.IO.WriteAllText(path,head+"return brokenColor; }");
+    Draw(app,scene,t,0);
+    Check(mat.LastError.Contains(path) && mat.LastError.Contains("(2,") && mat.LastError.Contains("brokenColor"),"file and line");
+    Check(mat.Revision==1,"failed compile retains pipeline");
+    stdio.IO.WriteAllText(path,"#ifdef RK_INSTANCE\n#error invalid_instance\n#endif\n"+green);
+    Draw(app,scene,t,0);
+    Check(mat.Revision==1 && mat.LastError.Contains("invalid_instance"),"all active variants roll back");
+    stdio.IO.WriteAllText(path,green);
+    Draw(app,scene,t,1);
+    Check(mat.Revision==2 && mat.LastError=="" && !mat.Refresh(),"reload without duplicates");
+    t.Dispose();
+    stdio.IO.RemoveFile(path);
+}
+
+def main() {
+    var backend = "d3d11";
+    if (os.Args().Length>0) { backend = os.Args()[0]; }
+    Picking();
+    var app = rk.Application(160,120,"Interaction",backend,"src/shaders",true);
+    try { Reload(app); }
+    finally { app.Close(); }
+    stdio.Console.PrintLine("Interaction tests passed ("+backend+")");
+}

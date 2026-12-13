@@ -1,4 +1,5 @@
 import math;
+import time;
 import render;
 import lighting from "./Lighting";
 import geo from "./Geometry";
@@ -19,6 +20,10 @@ export class Effect {
     var NearBlur = 10;
     var FarBlur = 10;
     var Exposure = 1;
+    var SelectedOnly = false;
+    var Minimum = 0.25;
+    var Maximum = 4;
+    var Color: math.Vec3;
     var Contrast = 1;
     var WhiteBalance: math.Vec3;
     var Lut: render.Texture;
@@ -56,9 +61,10 @@ export class Chain {
     def ResetHistory() { this.Revision += 1; }
 }
 
-def Surface(d: render.Device, directory: string, motion: bool) {
+def Surface(d: render.Device, directory: string, motion: bool, mask = false) {
     var prefix = "";
     if (motion) { prefix = "#define RK_MOTION 1\n"; }
+    if (mask) { prefix = "#define RK_MASK 1\n"; }
     var ps = lighting.Source(directory,"Coverage")+"\n"+lighting.Source(directory,"Geometry");
     return lighting.SurfacePass(d,prefix+lighting.Source(directory,"Mesh"),prefix+ps,false,"Geometry");
 }
@@ -76,6 +82,8 @@ def Radical(index: number, base: number) {
 
 export class Composer {
     var Geometry: lighting.SurfacePass;
+    var MaskPass: lighting.SurfacePass;
+    var Mask: lighting.Buffer;
     var Velocity: lighting.SurfacePass;
     var NormalDepth: lighting.Buffer;
     var Motion: lighting.Buffer;
@@ -102,6 +110,11 @@ export class Composer {
     private var levels: Array<lighting.Buffer> = [];
     private var ping: Array<lighting.Buffer> = [];
     private var history: Array<lighting.Buffer> = [];
+    private var meter: Array<lighting.Buffer> = [];
+    private var adaptation: Array<lighting.Buffer> = [];
+    private var adaptIndex = 0;
+    private var lastTime = 0;
+    private var edges: Array<lighting.Buffer> = [];
     private var ao: lighting.Buffer;
     private var width: number;
     private var height: number;
@@ -130,6 +143,7 @@ export class Composer {
         this.second = render.Uniform.Create(device,"u_rkSecond","Vec4");
         this.Geometry = Surface(device,directory,false);
         this.Velocity = Surface(device,directory,true);
+        this.MaskPass = Surface(device,directory,false,true);
     }
 
     private def Program(name: string) {
@@ -154,6 +168,10 @@ export class Composer {
         this.Clear(this.levels);
         this.Clear(this.ping);
         this.Clear(this.history);
+        this.Clear(this.meter);
+        this.Clear(this.adaptation);
+        this.Clear(this.edges);
+        if (this.Mask!=null) { this.Mask.Dispose(); this.Mask = null; }
         if (this.Scene!=null) { this.Scene.Dispose(); this.Scene = null; }
         if (this.NormalDepth!=null) { this.NormalDepth.Dispose(); this.NormalDepth = null; }
         if (this.Motion!=null) { this.Motion.Dispose(); this.Motion = null; }
@@ -186,6 +204,9 @@ export class Composer {
         if (key!="color" && key!="linear" && key!="depth" && key!="normals" && key!="motion") { throw Error("unknown post output"); }
         this.NeedGeometry = key!="color" && key!="linear";
         this.NeedMotion = key=="motion";
+        var mask = false;
+        var exposure = false;
+        var morph = false;
         var tone = false;
         var glow = false;
         var ambient = false;
@@ -201,14 +222,30 @@ export class Composer {
             } else if (k=="Tone") {
                 if (tone) { throw Error("only one tone mapping pass is allowed"); }
                 tone = true;
-            } else if (k=="AO") { ambient = true; this.NeedGeometry = true; }
+            } else if (k=="Exposure") {
+                if (exposure) { throw Error("only one auto exposure pass is allowed"); }
+                exposure = true;
+            } else if (k=="MorphAA") { morph = true; }
+            else if (k=="MotionBlur") { this.NeedMotion = true; }
+            else if (k=="SSR" || k=="Outline") {
+                this.NeedGeometry = true;
+                if (k=="SSR" || effect.SelectedOnly) { mask = true; }
+            }
+            else if (k=="Flare" || k=="Lens") { continue; }
+            else if (k=="AO" || k=="GTAO") { ambient = true; this.NeedGeometry = true; }
             else if (k=="Focus") { this.NeedGeometry = true; }
             else if (k=="Glow") { glow = true; }
             else if (k!="FXAA" && k!="Grade") { throw Error("unknown post effect "+k); }
         }
+        if (!exposure) { this.Clear(this.meter); }
+        if (!exposure || this.chain!=chain || this.revision!=chain.Revision || this.camera!=camera ||
+            this.target!=target || this.signature!=key) { this.Clear(this.adaptation); }
+        if (!morph) { this.Clear(this.edges); }
         if (!glow) { this.Clear(this.levels); }
         if (!ambient && this.ao!=null) { this.ao.Dispose(); this.ao = null; }
         if (this.NeedMotion) { this.NeedGeometry = true; }
+        if (mask && this.Mask==null) { this.Mask = lighting.Buffer(this.d,w,h,true); }
+        if (!mask && this.Mask!=null) { this.Mask.Dispose(); this.Mask = null; }
         if (!this.NeedMotion && this.Motion!=null) { this.Motion.Dispose(); this.Motion = null; }
         if (!this.NeedGeometry && this.NormalDepth!=null) { this.NormalDepth.Dispose(); this.NormalDepth = null; }
         if (this.NeedGeometry && this.NormalDepth==null) { this.NormalDepth = lighting.Buffer(this.d,w,h,true); }
@@ -303,18 +340,74 @@ export class Composer {
         return next.Texture;
     }
 
+    // Reduce log luminance on the GPU. The second channel carries the fraction
+    // of valid samples so odd image sizes do not bias the final mean.
+    private def Expose(input: render.Texture, dest: lighting.Buffer, e: Effect) {
+        if (e.Minimum<=0 || e.Maximum<e.Minimum || e.Exposure<=0 || e.Strength<0) {
+            throw Error("invalid exposure range");
+        }
+        var image = input;
+        var level = 0;
+        while (level==0 || image.Width>1 || image.Height>1) {
+            if (level==this.meter.Length) {
+                this.meter.Add(lighting.Buffer(this.d,math.Ceil(image.Width/4),math.Ceil(image.Height/4)));
+            }
+            var next = this.meter[level];
+            this.Draw("Meter",image,next.Target,[level,0,0,0],[0,0,0,0]);
+            image = next.Texture;
+            level += 1;
+        }
+        var now = time.Monotonic();
+        var weight = 1;
+        if (this.adaptation.Length==0) {
+            this.adaptation.Add(lighting.Buffer(this.d,1,1));
+            this.adaptation.Add(lighting.Buffer(this.d,1,1));
+        } else { weight = 1-math.Exp(-e.Strength*math.Max(0,now-this.lastTime)); }
+        this.lastTime = now;
+        var old = this.adaptation[this.adaptIndex];
+        this.adaptIndex = 1-this.adaptIndex;
+        var gain = this.adaptation[this.adaptIndex];
+        this.Draw("Adapt",image,gain.Target,[e.Exposure,e.Minimum,e.Maximum,weight],[0,0,0,0],old.Texture);
+        this.Draw("Exposure",input,dest.Target,[0,0,0,0],[0,0,0,0],gain.Texture);
+    }
+
     private def Apply(input: render.Texture, e: Effect) {
         if (e.Kind=="TAA") { return this.Temporal(input,e); }
         var dest = this.Next(input);
         if (e.Kind=="Glow") { this.Bloom(input,dest,e); }
-        else if (e.Kind=="AO") {
-            if (e.Radius<=0 || e.Bias<0) { throw Error("invalid SSAO parameters"); }
-            if (this.ao==null) { this.ao = lighting.Buffer(this.d,this.width,this.height); }
+        else if (e.Kind=="Exposure") { this.Expose(input,dest,e); }
+        else if (e.Kind=="MorphAA") {
+            if (this.edges.Length==0) {
+                this.edges.Add(lighting.Buffer(this.d,this.width,this.height));
+                this.edges.Add(lighting.Buffer(this.d,this.width,this.height));
+            }
+            this.Draw("Edges",input,this.edges[0].Target,[0,0,0,0],[0,0,0,0]);
+            this.Draw("Weights",this.edges[0].Texture,this.edges[1].Target,[0,0,0,0],[0,0,0,0]);
+            this.Draw("MorphAA",input,dest.Target,[e.Strength,0,0,0],[0,0,0,0],this.edges[1].Texture);
+        } else if (e.Kind=="MotionBlur") {
+            if (e.Strength<0 || e.Radius<=0) { throw Error("invalid shutter"); }
+            this.Draw(e.Kind,input,dest.Target,[e.Strength,e.Radius,0,0],[0,0,0,0],this.Motion.Texture);
+        } else if (e.Kind=="Outline") {
+            if (e.Radius<=0) { throw Error("invalid outline width"); }
+            var mask = input;
+            var enabled = 0;
+            if (e.SelectedOnly) { mask = this.Mask.Texture; enabled = 1; }
+            this.Draw(e.Kind,input,dest.Target,[e.Strength,e.Radius,enabled,0],[e.Color.X,e.Color.Y,e.Color.Z,0],mask);
+        } else if (e.Kind=="Lens" || e.Kind=="Flare") {
+            this.Draw(e.Kind,input,dest.Target,[e.Strength,e.Radius,e.Threshold,0],[0,0,0,0]);
+        } else if (e.Kind=="AO" || e.Kind=="GTAO" || e.Kind=="SSR") {
+            if (e.Radius<=0 || e.Bias<0 || e.Threshold<=0) { throw Error("invalid screen-space parameters"); }
             var p = this.Projection;
             var ortho = p.Get(3,3);
             var offsetX = -p.Get(0,2)+p.Get(0,3);
             var offsetY = -p.Get(1,2)+p.Get(1,3);
-            this.Draw("AO",input,this.ao.Target,[e.Radius,e.Bias,e.Strength,ortho],
+            if (e.Kind=="SSR") {
+                this.Draw("SSR",input,dest.Target,[e.Radius,e.Threshold,e.Strength,ortho],
+                          [1/p.Get(0,0),1/p.Get(1,1),offsetX,offsetY],this.Mask.Texture);
+                return dest.Texture;
+            }
+            if (this.ao==null) { this.ao = lighting.Buffer(this.d,this.width,this.height); }
+            this.Draw(e.Kind,input,this.ao.Target,[e.Radius,e.Bias,e.Strength,ortho],
                       [1/p.Get(0,0),1/p.Get(1,1),offsetX,offsetY]);
             this.Draw("Denoise",input,dest.Target,[e.Radius,0,0,0],[0,0,0,0],this.ao.Texture);
         } else if (e.Kind=="Focus") {

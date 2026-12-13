@@ -21,21 +21,34 @@ def Import(d: render.Device) {
                                "KHR_materials_volume","KHR_materials_transmission"];
     materials[0] = {pbrMetallicRoughness:{baseColorTexture:Info(0),metallicRoughnessTexture:Info(1)},
         normalTexture:Info(2),occlusionTexture:Info(3),emissiveTexture:Info(4),
-        extensions:{KHR_materials_clearcoat:{clearcoatFactor:0.75,clearcoatRoughnessFactor:0.15},
-            KHR_materials_ior:{ior:1.33},KHR_materials_transmission:{transmissionFactor:0.8},
-            KHR_materials_volume:{thicknessFactor:2,attenuationDistance:3,attenuationColor:[0.1,0.2,0.3]}}};
+        extensions:{KHR_materials_clearcoat:{clearcoatFactor:0.75,clearcoatRoughnessFactor:0.15,clearcoatTexture:Info(5),clearcoatRoughnessTexture:Info(6),clearcoatNormalTexture:Info(7)},
+            KHR_materials_ior:{ior:1.33},KHR_materials_transmission:{transmissionFactor:0.8,transmissionTexture:Info(8)},
+            KHR_materials_volume:{thicknessFactor:2,thicknessTexture:Info(9),attenuationDistance:3,attenuationColor:[0.1,0.2,0.3]}}};
     var model = rk.ImportGltf(d,render.GltfDocument.Parse(json.Stringify(root)));
     var mesh = model.Child(0).Child(0).Child(0) as rk.Mesh;
     var mat = mesh.Surface as rk.StandardMaterial;
     Check(mat.Clearcoat==0.75 && mat.ClearcoatRoughness==0.15 && mat.Transmission==0.8 && mat.IOR==1.33 &&
           mat.Thickness==2 && mat.AttenuationDistance==3 && mat.AttenuationColor.Y==0.2,"glTF optical properties");
     Check(mat.Map==mat.NormalMap && model.Warnings.Length==0,"shared image, independent transforms");
-    for (var i=0; i<5; i+=1) {
+    Check(mat.ClearcoatMap==mat.Map && mat.ClearcoatNormalMap==mat.Map && mat.ThicknessMap==mat.Map &&
+        mat.TransmissionMap==mat.Map && mat.ClearcoatRoughnessMap==mat.Map,"optical map import");
+    for (var i=0; i<10; i+=1) {
         var p = 8*i;
         Check(math.Abs(mat.UV[p])<0.00001 && mat.UV[p+1]==-i-2 && mat.UV[p+4]==i+1 &&
               mat.UV[p+2]==i*0.1 && mat.UV[p+6]==i*0.2 && mat.UV[p+3]==i%2,"offset, rotation, scale and UV override");
     }
     model.Dispose();
+    root.extensionsUsed = ["KHR_materials_anisotropy","KHR_materials_iridescence","KHR_materials_sheen"];
+    materials[0] = {extensions:{
+        KHR_materials_anisotropy:{anisotropyStrength:0.6,anisotropyRotation:0.4},
+        KHR_materials_iridescence:{iridescenceFactor:0.9,iridescenceThicknessMaximum:380},
+        KHR_materials_sheen:{sheenColorFactor:[0.2,0.3,0.4],sheenRoughnessFactor:0.7}}};
+    var partial = rk.ImportGltf(d,render.GltfDocument.Parse(json.Stringify(root)));
+    var sample = (partial.Child(0).Child(0).Child(0) as rk.Mesh).Surface as rk.StandardMaterial;
+    Check(sample.Anisotropy==0.6 && sample.AnisotropyRotation==0.4 && sample.Iridescence==0.9 &&
+        sample.FilmThickness==380 && sample.Sheen.Y==0.3 && sample.SheenRoughness==0.7 &&
+        partial.Warnings.Length==3,"partial material extensions and warnings");
+    partial.Dispose();
 }
 
 def Frame(app: rk.Application, scene: rk.Scene, target: render.RenderTarget) {

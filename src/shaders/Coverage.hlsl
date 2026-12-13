@@ -1,5 +1,5 @@
 // Negative cutoffs denote opaque (-1) and source-alpha blending (-2).
-float4 u_rkFlags; // cutoff, signed winding (magnitude 2 = double-sided), receive shadow, reserved
+float4 u_rkFlags; // cutoff, signed winding (magnitude 2 = double-sided), receiver/selection, reflection clip sign/mask weight
 bool backFace(bool front) {
     // glTF's CCW faces have SV_IsFrontFace=false with the default D3D rasterizer.
     return front == (u_rkFlags.y > 0);
@@ -22,7 +22,7 @@ float3 displayRGB(float3 c) {
     return lerp(c*12.92,1.055*pow(c,1/2.4)-0.055,step(0.0031308,c));
 }
 
-float4 u_rkUV[10];
+float4 u_rkUV[20];
 float2 mapUV(float4 uv, uint slot) {
     float4 a = u_rkUV[slot*2], b = u_rkUV[slot*2+1];
     float3 st = float3(a.w>0 ? uv.zw : uv.xy,1);

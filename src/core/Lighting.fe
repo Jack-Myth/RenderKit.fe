@@ -16,7 +16,7 @@ export def Source(directory: string, name: string) {
 
 export def Surface(device: render.Device, directory: string, pixel: string) {
     var prefix = Source(directory,"Coverage")+"\n";
-    if (pixel != "Depth") { prefix += Source(directory,"Shadow")+"\n"; }
+    if (pixel != "Depth") { prefix += Source(directory,"Shadow")+"\n"+Source(directory,"Air")+"\n"; }
     return SurfacePass(device,Source(directory,"Mesh"),prefix+Source(directory,pixel),pixel == "Depth",pixel);
 }
 
@@ -27,6 +27,7 @@ export class SurfacePass {
     private var pixel: string;
     private var label: string;
     private var depth: bool;
+    private var programs: Array<render.Shader> = [];
     private var opaque: Array<render.Pipeline> = [];
     private var transparent: Array<render.Pipeline> = [];
 
@@ -36,6 +37,7 @@ export class SurfacePass {
         this.label = label;
         this.depth = depth;
         this.pixel = pixel;
+        this.programs.SetLength(3);
         this.opaque.SetLength(3);
         this.transparent.SetLength(3);
     }
@@ -47,15 +49,16 @@ export class SurfacePass {
         if (this.opaque[slot] == null) {
             var d = this.device;
             var vs = this.vertex;
-            if (skin) { vs = "#define RK_SKIN 1\n"+vs; }
+            if (skin) { vs = "#define RK_SKIN 1\n#line 1\n"+vs; }
             var ps = this.pixel;
             if (instanced) {
-                vs = "#define RK_INSTANCE 1\n"+vs;
-                ps = "#define RK_INSTANCE 1\n"+ps;
+                vs = "#define RK_INSTANCE 1\n#line 1\n"+vs;
+                ps = "#define RK_INSTANCE 1\n#line 1\n"+ps;
             }
             var shader: render.Shader;
             try { shader = render.Shader.CreateHlsl(d,vs,ps); }
             catch (e) { throw Error(this.label+" - "+e.message); }
+            this.programs[slot] = shader;
             var write = !this.depth;
             this.opaque[slot] = render.Pipeline.Create(d,{Shader:shader,Cull:"none",DepthTest:"less",ColorWrite:write,AlphaWrite:write});
             if (write) {
@@ -63,6 +66,26 @@ export class SurfacePass {
             }
         }
         return slot;
+    }
+
+    def Match(previous: SurfacePass) {
+        try {
+            this.Prepare(false);
+            if (previous.programs[1]!=null) { this.Prepare(true); }
+            if (previous.programs[2]!=null) { this.Prepare(false,true); }
+        } catch (err) {
+            this.Dispose();
+            throw err;
+        }
+    }
+
+    def Dispose() {
+        for (var i=0; i<this.programs.Length; i+=1) {
+            if (this.programs[i]!=null) { this.programs[i].Dispose(); }
+            this.programs[i] = null;
+            this.opaque[i] = null;
+            this.transparent[i] = null;
+        }
     }
 
     def Bind(skin: bool, blend: bool, instanced = false) {
@@ -92,13 +115,32 @@ export class Buffer {
     }
 }
 
+export class OpticalMaps {
+    var Owner: dynamic;
+    var Inputs: Array<render.Texture> = [];
+    var Atlas: Buffer;
+    var Used = true;
+    var Revision: number;
+
+    def Matches(inputs: Array<render.Texture>, revision: number) {
+        if (this.Revision!=revision) { return false; }
+        for (var i=0; i<6; i+=1) {
+            if (this.Inputs[i]!=inputs[i] || (inputs[i]!=null && inputs[i].IsDisposed())) { return false; }
+        }
+        return true;
+    }
+}
+
 // Shared by a renderer. Allocate only the passes required by this scene.
 export class Lighting {
     private var device: render.Device;
     private var directory: string;
     private var quad: geo.Geometry;
+    private var packShader: render.Pipeline;
+    private var packSamplers: Array<render.Uniform> = [];
     private var bake: render.Pipeline;
     private var cubeBake: render.Pipeline;
+    private var atmosphere: render.Pipeline;
     private var sky: render.Pipeline;
     private var cubeSky: render.Pipeline;
     private var skyParams: render.Uniform;
@@ -141,6 +183,17 @@ export class Lighting {
         return render.Pipeline.Create(this.device,{Shader:program,Cull:"none",DepthTest:"none",DepthWrite:false});
     }
 
+    def Atmosphere() {
+        if (this.atmosphere==null) {
+            var ps = "#define RK_SKY 1\n"+Source(this.directory,"Air");
+            var shader = render.Shader.CreateHlsl(this.device,Source(this.directory,"Screen"),ps);
+            this.atmosphere = render.Pipeline.Create(this.device,{Shader:shader,Cull:"none",DepthTest:"none",DepthWrite:false});
+        }
+        this.device.SetPipeline(this.atmosphere);
+        this.quad.Bind(this.device);
+        this.device.Draw();
+    }
+
     def Sky(texture: render.Texture, angle: number, intensity: number, linear: number) {
         if (texture==null) { return; }
         if (texture.IsDisposed() || texture.Format!="RGBA16F") { throw Error("expected a live RGBA16F background"); }
@@ -177,6 +230,42 @@ export class Lighting {
             this.device.Draw();
             this.cached = texture;
         } finally { this.device.EndPass(); }
+    }
+
+    def Pack(owner: dynamic, inputs: Array<render.Texture>, white: render.Texture, revision: number) {
+        if (this.packShader==null) {
+            this.packShader = ScreenPass(this.device,this.directory,"Pack");
+            var names: Array<string> = ["s_rkPack0","s_rkPack1","s_rkPack2","s_rkPack3","s_rkPack4","s_rkPack5"];
+            for (var i=0; i<6; i+=1) {
+                this.packSamplers.Add(render.Uniform.Create(this.device,names[i],"Sampler"));
+            }
+        }
+        var size = 1;
+        for (var i=0; i<6; i+=1) {
+            var t = inputs[i];
+            if (t!=null) {
+                if (t.IsDisposed() || t.IsCube) { throw Error("expected live 2D layer maps"); }
+                size = math.Max(size,math.Max(t.Width,t.Height));
+            }
+        }
+        size = math.Min(size,2048);
+        var pack = OpticalMaps();
+        pack.Owner = owner;
+        pack.Revision = revision;
+        pack.Inputs = inputs;
+        pack.Atlas = Buffer(this.device,3*size,2*size);
+        this.device.BeginPass(pack.Atlas.Target);
+        try {
+            this.device.SetPipeline(this.packShader);
+            for (var i=0; i<6; i+=1) {
+                var t = inputs[i];
+                if (t==null) { t = white; }
+                this.device.SetTexture(i,this.packSamplers[i],t);
+            }
+            this.quad.Bind(this.device);
+            this.device.Draw();
+        } finally { this.device.EndPass(); }
+        return pack;
     }
 
     def BindStandard(white: render.Texture, orm: render.Texture, normals: render.Texture,

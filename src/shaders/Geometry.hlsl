@@ -19,7 +19,9 @@ float4 main(float4 pos:SV_POSITION,float4 uv:TEXCOORD0,float3 normal:TEXCOORD1,
 #endif
     float a = baseMap.Sample(s_rkMap,mapUV(uv,0)).a*color.a*u_rkColor.a;
     coverage(a,front);
-#ifdef RK_MOTION
+#ifdef RK_MASK
+    return float4(u_rkFlags.zw,0,1);
+#elif defined(RK_MOTION)
     if (prior.w<=0 || u_rkVelocity.z==0) return 0;
     float2 prevUV = prior.xy/prior.w*float2(0.5,-0.5)+0.5;
     return float4(pos.xy*u_rkVelocity.xy-prevUV,oldDepth,1);

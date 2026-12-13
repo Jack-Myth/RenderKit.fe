@@ -121,7 +121,7 @@ export def FromMesh(mesh: render.Mesh) {
     return g;
 }
 
-class Builder {
+export class Builder {
     var format: render.VertexLayout;
     var vertices: stdio.IO.ByteBufferView;
     var indices: stdio.IO.ByteBufferView;
@@ -257,6 +257,34 @@ export def Cylinder(radius: number, height: number, sides: number) {
                     b.Triangle(k+1,k+3,top);
                     b.Triangle(k+3,top+2,top);
                 } else { b.Triangle(center,k,k+2); }
+            }
+        }
+    }
+    return b.Finish();
+}
+
+// Samples run from -X to +X, then from -Z to +Z. Use central differences
+// inside the grid and one-sided differences on the boundary.
+export def HeightField(width: number, depth: number, columns: number, rows: number, heights: Array<number>) {
+    Positive(width); Positive(depth); Segments(columns,2); Segments(rows,2);
+    if (heights.Length!=columns*rows) { throw Error("height field size mismatch"); }
+    var b = Builder(columns*rows,6*(columns-1)*(rows-1));
+    var dx = width/(columns-1);
+    var dz = depth/(rows-1);
+    for (var j=0; j<rows; j+=1) {
+        for (var i=0; i<columns; i+=1) {
+            var k = j*columns+i;
+            var left = math.Max(i-1,0);
+            var right = math.Min(i+1,columns-1);
+            var near = math.Max(j-1,0);
+            var far = math.Min(j+1,rows-1);
+            var x = (heights[j*columns+left]-heights[j*columns+right])/((right-left)*dx);
+            var z = (heights[near*columns+i]-heights[far*columns+i])/((far-near)*dz);
+            var n = math.Vec3.Create(x,1,z).Normalize();
+            b.Vertex(i*dx-width/2,heights[k],j*dz-depth/2,n.X,n.Y,n.Z,i/(columns-1),j/(rows-1));
+            if (i+1<columns && j+1<rows) {
+                b.Triangle(k,k+columns,k+1);
+                b.Triangle(k+1,k+columns,k+columns+1);
             }
         }
     }

@@ -1,0 +1,349 @@
+import render;
+import collections;
+import stdio;
+import math;
+import geo from "./Geometry";
+
+def Count(n: number, minimum: number) {
+    if (!math.IsFinite(n) || n<minimum || n!=math.Floor(n)) { throw Error("invalid subdivision count"); }
+}
+
+export def Bezier(points: Array<math.Vec3>, segments: number) {
+    Count(segments,1);
+    Count(points.Length,2);
+    var result: Array<math.Vec3> = [];
+    for (var i=0; i<=segments; i+=1) {
+        var t = i/segments;
+        var work = points.Slice(0);
+        for (var n=points.Length-1; n>0; n-=1) {
+            for (var j=0; j<n; j+=1) {
+                work[j] = work[j].Scale(1-t).Add(work[j+1].Scale(t));
+            }
+        }
+        result.Add(work[0]);
+    }
+    return result;
+}
+
+// Uniform Catmull-Rom, one-sided tangents at the two open ends.
+export def Spline(points: Array<math.Vec3>, segments: number) {
+    Count(segments,1);
+    Count(points.Length,2);
+    var result: Array<math.Vec3> = [];
+    var end = points.Length-1;
+    for (var i=0; i<=segments; i+=1) {
+        var u = i*end/segments;
+        var k = math.Min(end-1,math.Floor(u));
+        var t = u-k;
+        var p = points[k];
+        var q = points[k+1];
+        var a = q.Sub(p);
+        var b = a;
+        if (k>0) { a = q.Sub(points[k-1]).Scale(0.5); }
+        if (k+1<end) { b = points[k+2].Sub(p).Scale(0.5); }
+        result.Add(p.Scale((2*t-3)*t*t+1).Add(q.Scale((3-2*t)*t*t))
+            .Add(a.Scale(t*(1-t)*(1-t))).Add(b.Scale(t*t*(t-1))));
+    }
+    return result;
+}
+
+def Unit(v: math.Vec3) {
+    if (v.Length()<0.000001) { throw Error("degenerate path"); }
+    return v.Normalize();
+}
+
+def Ring(b: geo.Builder, p: math.Vec3, n: math.Vec3, u: number, v: number,
+         sides: number, first: bool, second: bool) {
+    var k = b.count;
+    b.Vertex(p.X,p.Y,p.Z,n.X,n.Y,n.Z,u,1-v);
+    if (first) { b.Triangle(k,k+1,k+sides+1); }
+    if (second) { b.Triangle(k+1,k+sides+2,k+sides+1); }
+}
+
+export def Tube(points: Array<math.Vec3>, radius: number, sides: number) {
+    Count(sides,3);
+    Count(points.Length,2);
+    if (radius<=0) { throw Error("expected positive tube radius"); }
+    var end = points.Length-1;
+    var b = geo.Builder((end+1)*(sides+1),6*sides*end);
+    var last = Unit(points[1].Sub(points[0]));
+    var x = math.Vec3.UnitY();
+    if (math.Abs(last.Y)>0.9) { x = math.Vec3.UnitX(); }
+    x = Unit(x.Cross(last));
+    for (var j=0; j<=end; j+=1) {
+        var axis = Unit(points[math.Min(end,j+1)].Sub(points[math.Max(0,j-1)]));
+        // Parallel transport keeps the cross section continuous at inflections.
+        var v = last.Cross(axis);
+        var denom = 1+last.Dot(axis);
+        if (denom<0.00001) { throw Error("tube path reverses direction"); }
+        x = Unit(x.Add(v.Cross(x)).Add(v.Cross(v.Cross(x)).Scale(1/denom)));
+        var y = axis.Cross(x);
+        last = axis;
+        for (var i=0; i<=sides; i+=1) {
+            var a = math.Tau*i/sides;
+            var n = x.Scale(math.Cos(a)).Add(y.Scale(math.Sin(a)));
+            var quad = i<sides && j<end;
+            Ring(b,points[j].Add(n.Scale(radius)),n,i/sides,j/end,sides,quad,quad);
+        }
+    }
+    return b.Finish();
+}
+
+// Profile runs bottom to top in (radius, height), around the Y axis.
+export def Lathe(points: Array<math.Vec3>, sides: number) {
+    Count(sides,3);
+    Count(points.Length,2);
+    var end = points.Length-1;
+    var triangles = 0;
+    for (var i=0; i<=end; i+=1) {
+        if (points[i].X<0) { throw Error("negative profile radius"); }
+        if (points[i].X>0) {
+            if (i>0) { triangles += 1; }
+            if (i<end) { triangles += 1; }
+        }
+    }
+    if (triangles==0) { throw Error("empty lathe"); }
+    var b = geo.Builder((end+1)*(sides+1),triangles*3*sides);
+    for (var j=0; j<=end; j+=1) {
+        var d = points[math.Min(end,j+1)].Sub(points[math.Max(0,j-1)]);
+        var p = points[j];
+        for (var i=0; i<=sides; i+=1) {
+            var a = math.Tau*i/sides;
+            var x = math.Sin(a);
+            var z = math.Cos(a);
+            var n = Unit(math.Vec3.Create(x*d.Y,-d.X,z*d.Y));
+            var quad = i<sides && j<end;
+            Ring(b,math.Vec3.Create(p.X*x,p.Y,p.X*z),n,i/sides,j/end,sides,quad && p.X>0,quad && points[j+1].X>0);
+        }
+    }
+    return b.Finish();
+}
+
+def Cross(a: math.Vec3,b: math.Vec3,c: math.Vec3) {
+    return (b.X-a.X)*(c.Y-a.Y)-(c.X-a.X)*(b.Y-a.Y);
+}
+
+// Ear clipping for a simple XY contour. Both windings are accepted.
+export def Shape(points: Array<math.Vec3>, depth: number) {
+    var n = points.Length;
+    Count(n,3);
+    var area = 0;
+    for (var i=0; i<n; i+=1) { area += Cross(points[0],points[i],points[(i+1)%n]); }
+    if (math.Abs(area)<0.00000001) { throw Error("degenerate contour"); }
+    var path: Array<math.Vec3> = [];
+    var indices: Array<number> = [];
+    var vertices = n;
+    var count = (n-2)*3;
+    if (depth>0) { vertices = 6*n; count = 2*count+6*n; }
+    var b = geo.Builder(vertices,count);
+    for (var i=0; i<n; i+=1) {
+        var j = i;
+        if (area<0) { j = n-1-i; }
+        var p = points[j];
+        path.Add(math.Vec3.Create(p.X,p.Y,0));
+        indices.Add(i);
+        b.Vertex(p.X,p.Y,depth,0,0,1,p.X,-p.Y);
+    }
+    if (depth>0) {
+        for (var i=0; i<n; i+=1) {
+            var p = path[i];
+            b.Vertex(p.X,p.Y,0,0,0,-1,p.X,-p.Y);
+        }
+        var up = math.Vec3.UnitZ().Scale(depth);
+        for (var i=0; i<n; i+=1) {
+            var p = path[i];
+            var q = path[(i+1)%n];
+            if (p.Sub(q).Length()<0.000001) { throw Error("repeated contour point"); }
+            b.Face(p.Add(q).Add(up).Scale(0.5),q.Sub(p),up);
+        }
+    }
+    while (indices.Length>=3) {
+        var cut = false;
+        var size = indices.Length;
+        for (var i=0; i<size; i+=1) {
+            var a = indices[(i+size-1)%size];
+            var mid = indices[i];
+            var c = indices[(i+1)%size];
+            if (Cross(path[a],path[mid],path[c])<=0) { continue; }
+            var empty = true;
+            for (var j=0; j<size; j+=1) {
+                var k = indices[j];
+                if (k==a || k==mid || k==c) { continue; }
+                var q = path[k];
+                if (Cross(path[a],path[mid],q)>=0 && Cross(path[mid],path[c],q)>=0 && Cross(path[c],path[a],q)>=0) {
+                    empty = false;
+                    break;
+                }
+            }
+            if (!empty) { continue; }
+            b.Triangle(a,mid,c);
+            if (depth>0) { b.Triangle(n+c,n+mid,n+a); }
+            indices.RemoveAt(i);
+            cut = true;
+            break;
+        }
+        if (!cut) { throw Error("unable to triangulate contour"); }
+    }
+    return b.Finish();
+}
+
+// Byte-exact welding includes normals, both UVs, color and tangent handedness.
+// Collision chains keep coincident seams intact.
+export def Merge(parts: Array<geo.Geometry>, weld: bool) {
+    var layout = geo.Layout();
+    var stride = layout.Stride;
+    var total = 0;
+    var count = 0;
+    for (var i=0; i<parts.Length; i+=1) {
+        var part = parts[i];
+        if (part.Format.Stride!=stride || part.MorphCount>0 || part.RequiredJoints>0) {
+            throw Error("expected static RenderKit geometry");
+        }
+        total += part.Vertices.Length;
+        if (part.Wide) { count += part.Indices.Length/4; }
+        else { count += part.Indices.Length/2; }
+    }
+    if (count==0) { throw Error("empty geometry"); }
+    var vertices = stdio.IO.ByteBufferView.New(ByteBuffer(total));
+    var indices = stdio.IO.ByteBufferView.New(ByteBuffer(count*4));
+    var buckets = collections.Map<number,number>.Create();
+    var links: Array<number> = [];
+    var length = 0;
+    var write = 0;
+    for (var i=0; i<parts.Length; i+=1) {
+        var part = parts[i];
+        var src = stdio.IO.ByteBufferView.New(part.Vertices);
+        var elements = stdio.IO.ByteBufferView.New(part.Indices);
+        var remap: Array<number> = [];
+        for (var j=0; j<part.Vertices.Length; j+=stride) {
+            var id = -1;
+            var key = 0;
+            var head = -1;
+            if (weld) {
+                for (var k=0; k<stride; k+=4) { key = (key*257+src.GetUInt32(j+k))%2147483647; }
+                head = buckets.GetOrDefault(key,-1);
+                id = head;
+                while (id>=0) {
+                    var same = true;
+                    for (var k=0; k<stride; k+=4) {
+                        if (vertices.GetUInt32(id*stride+k)!=src.GetUInt32(j+k)) { same = false; break; }
+                    }
+                    if (same) { break; }
+                    id = links[id];
+                }
+            }
+            if (id<0) {
+                id = length/stride;
+                if (weld) { buckets[key] = id; links.Add(head); }
+                for (var k=0; k<stride; k+=4) { vertices.SetUInt32(length+k,src.GetUInt32(j+k)); }
+                length += stride;
+            }
+            remap.Add(id);
+        }
+        var step = 2;
+        if (part.Wide) { step = 4; }
+        for (var j=0; j<part.Indices.Length; j+=step) {
+            var id = elements.GetUInt16(j);
+            if (part.Wide) { id = elements.GetUInt32(j); }
+            indices.SetUInt32(write,remap[id]);
+            write += 4;
+        }
+    }
+    var bytes = vertices.Buffer;
+    if (length<total) { bytes = bytes.Slice(0,length); }
+    return geo.Geometry(layout,bytes,indices.Buffer,true);
+}
+
+// Pixel lettering. Emit front/back runs, then only exposed side walls.
+class GlyphGrid {
+    var Data: ByteBuffer;
+    var Width: number;
+    var Height: number;
+    var Origin: math.Vec3;
+
+    def Filled(x: number,y: number) {
+        return x>=0 && y>=0 && x<this.Width && y<this.Height && this.Data.Get(y*this.Width+x)>=128;
+    }
+
+    def Draw(b: geo.Builder, unit: number, depth: number) {
+        var faces = 0;
+        var z = math.Vec3.UnitZ().Scale(depth);
+        var u = math.Vec3.UnitX().Scale(unit);
+        var v = math.Vec3.UnitY().Scale(unit);
+        for (var y=0; y<this.Height; y+=1) {
+            for (var x=0; x<this.Width; x+=1) {
+                if (!this.Filled(x,y)) { continue; }
+                var p = this.Origin.Add(math.Vec3.Create((x+0.5)*unit,-(y+0.5)*unit,depth/2));
+                if (!this.Filled(x-1,y)) {
+                    var run = 1;
+                    while (this.Filled(x+run,y)) { run += 1; }
+                    if (b!=null) {
+                        var c = p.Add(u.Scale((run-1)/2));
+                        b.Face(c.Add(z.Scale(0.5)),u.Scale(run),v);
+                        b.Face(c.Sub(z.Scale(0.5)),u.Scale(-run),v);
+                        b.Face(p.Sub(u.Scale(0.5)),z,v);
+                    }
+                    faces += 3;
+                }
+                if (!this.Filled(x+1,y)) {
+                    if (b!=null) { b.Face(p.Add(u.Scale(0.5)),v,z); }
+                    faces += 1;
+                }
+                if (!this.Filled(x,y-1)) {
+                    if (b!=null) { b.Face(p.Add(v.Scale(0.5)),z,u); }
+                    faces += 1;
+                }
+                if (!this.Filled(x,y+1)) {
+                    if (b!=null) { b.Face(p.Sub(v.Scale(0.5)),u,z); }
+                    faces += 1;
+                }
+            }
+        }
+        return faces;
+    }
+}
+
+export def Text(font: render.Font, text: string, height: number, depth: number, resolution: number) {
+    Count(resolution,4);
+    if (height<=0 || depth<=0) { throw Error("invalid letter size"); }
+    var unit = height/resolution;
+    var pen = 0;
+    var baseline = 0;
+    var last = -1;
+    var faces = 0;
+    var grids: Array<GlyphGrid> = [];
+    for (var i=0; i<text.Length; i+=1) {
+        var cp = text.ByteAt(i)+0;
+        if (cp>=128) {
+            if (cp>=240) { cp = cp & 7; }
+            else if (cp>=224) { cp = cp & 15; }
+            else { cp = cp & 31; }
+            while (i+1<text.Length && (text.ByteAt(i+1) & 192)==128) {
+                i += 1;
+                cp = cp*64+(text.ByteAt(i) & 63);
+            }
+        }
+        if (cp==10) {
+            pen = 0; last = -1;
+            baseline -= font.GetMetrics(resolution).LineHeight;
+            continue;
+        }
+        if (last>=0) { pen += font.GetKerning(last,cp,resolution); }
+        var glyph = font.RasterizeGlyph(cp,resolution);
+        if (glyph.Width>0 && glyph.Height>0) {
+            var grid = GlyphGrid();
+            grid.Data = glyph.Image.GetPixels();
+            grid.Width = glyph.Width;
+            grid.Height = glyph.Height;
+            grid.Origin = math.Vec3.Create((pen+glyph.BearingX)*unit,(baseline+glyph.BearingY)*unit,0);
+            faces += grid.Draw(null,unit,depth);
+            grids.Add(grid);
+        }
+        pen += glyph.Advance;
+        last = cp;
+    }
+    if (faces==0) { throw Error("empty text geometry"); }
+    var builder = geo.Builder(4*faces,6*faces);
+    for (var i=0; i<grids.Length; i+=1) { grids[i].Draw(builder,unit,depth); }
+    return builder.Finish();
+}

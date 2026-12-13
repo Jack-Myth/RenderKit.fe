@@ -1,0 +1,266 @@
+import rk from "../src/RenderKit";
+import render;
+import os;
+import math;
+import stdio;
+
+def Check(ok: bool, reason: string) {
+    if (!ok) { throw Error(reason); }
+}
+
+def Frame(app: rk.Application, s: rk.Scene, c: rk.PerspectiveCamera, rt: render.RenderTarget): render.Image {
+    app.Device.BeginFrame();
+    try { app.Graphics.Render(s,c,rt); }
+    finally { app.Device.EndFrame(); }
+    if (app.Device.GetBackend()=="noop") { return null; }
+    return rt.ReadImage();
+}
+
+def Sky(app: rk.Application, rt: render.RenderTarget) {
+    var s = rk.Scene();
+    var c = rk.PerspectiveCamera();
+    s.Sky = rk.Atmosphere();
+    var sun = rk.DirectionalLight();
+    s.Add(sun);
+    s.Sky.SetTime(12,sun);
+    var noon = Frame(app,s,c,rt);
+    s.Sky.SetTime(0,sun);
+    var night = Frame(app,s,c,rt);
+    if (noon!=null) { Check(noon.GetPixel(64,16)[2]>night.GetPixel(64,16)[2]+80,"day/night"); }
+    s.Sky.SetTime(9,sun);
+    sun.Shadow = rk.Shadow();
+    sun.Shadow.Resolution = 128;
+    var m = rk.Material(1,0,0);
+    m.Unlit = true;
+    var card = rk.Mesh(rk.PlaneGeometry(3,3),m);
+    s.Add(card);
+    s.Fog = rk.Fog();
+    s.Fog.Color = math.Vec3.UnitZ();
+    s.Fog.Mode = "linear";
+    s.Fog.Far = 4;
+    var blue = Frame(app,s,c,rt);
+    s.Fog.Mode = "exp2";
+    s.Fog.Density = 0;
+    var red = Frame(app,s,c,rt);
+    s.Fog.Mode = "height";
+    s.Fog.Density = 0.2;
+    s.Fog.Falloff = 2;
+    var haze = Frame(app,s,c,rt);
+    if (red!=null) {
+        Check(blue.GetPixel(64,64)[2]>250 && red.GetPixel(64,64)[0]>250,"distance fog");
+        Check(haze.GetPixel(64,96)[2]>haze.GetPixel(64,32)[2]+40,"exponential height integral");
+    }
+    s.Fog.Scattering = 0.5;
+    Frame(app,s,c,rt);
+    card.Geometry.Dispose();
+}
+
+def Physical(app: rk.Application, rt: render.RenderTarget) {
+    var s = rk.Scene();
+    s.EnvironmentIntensity = 0;
+    var c = rk.PerspectiveCamera();
+    var m = rk.StandardMaterial();
+    var card = rk.Mesh(rk.PlaneGeometry(3,3),m);
+    s.Add(card);
+    var area = rk.RectAreaLight();
+    area.Position = math.Vec3.Create(0,0,2);
+    area.Width = 2;
+    s.Add(area);
+    var lit = Frame(app,s,c,rt);
+    area.Direction = math.Vec3.UnitZ();
+    var dark = Frame(app,s,c,rt);
+    var hemi = rk.HemisphereLight();
+    hemi.Direction = math.Vec3.UnitZ();
+    hemi.Color = math.Vec3.UnitY();
+    hemi.Ground = math.Vec3.UnitX();
+    s.Add(hemi);
+    var green = Frame(app,s,c,rt);
+    if (lit!=null) {
+        Check(lit.GetPixel(64,64)[0]>70 && dark.GetPixel(64,64)[0]<3,"one-sided area light");
+        Check(green.GetPixel(64,64)[1]>245 && green.GetPixel(64,64)[0]<5,"hemisphere direction");
+    }
+    hemi.Intensity = 0;
+    area.Intensity = 0;
+    var paper = rk.Material();
+    paper.Unlit = true;
+    var back = rk.Mesh(card.Geometry,paper);
+    back.Position = math.Vec3.Create(0,0,-2);
+    s.Add(back);
+    m.Transmission = 1;
+    m.Thickness = 1;
+    m.AttenuationDistance = 1;
+    m.AttenuationColor = math.Vec3.Create(0.25,1,1);
+    var rear = rk.StandardMaterial();
+    rear.Transmission = 1;
+    rear.Thickness = 1;
+    rear.AttenuationDistance = 1;
+    rear.AttenuationColor = math.Vec3.Create(1,0.25,1);
+    var glass = rk.Mesh(card.Geometry,rear);
+    glass.Position = math.Vec3.Create(0,0,-1);
+    s.Add(glass);
+    var pair = Frame(app,s,c,rt);
+    var image = render.Image.Create(2,2);
+    image.Clear(255,0,255,255);
+    var tex = render.Texture.CreateFromImage(app.Device,image);
+    m.ThicknessMap = tex;
+    var thin = Frame(app,s,c,rt);
+    image.Clear(255,255,255,255);
+    tex.Update(0,0,2,2,image.GetPixels());
+    m.LayerRevision += 1;
+    var updated = Frame(app,s,c,rt);
+    if (updated!=null) { Check(updated.GetPixel(64,64)[0]<150,"optical atlas refresh"); }
+    m.ThicknessMap = null;
+    image.Clear(0,255,255,255);
+    var blocked = render.Texture.CreateFromImage(app.Device,image);
+    m.TransmissionMap = blocked;
+    var opaque = Frame(app,s,c,rt);
+    if (pair!=null) {
+        var p = pair.GetPixel(64,64);
+        Check(p[0]>115 && p[0]<150 && p[1]>115 && p[1]<150 && p[2]>235,"sorted glass layers");
+        Check(thin.GetPixel(64,64)[0]>235 && opaque.GetPixel(64,64)[0]<5,"G thickness and R transmission");
+    }
+    m.Transmission = 0;
+    m.Clearcoat = 1;
+    m.ClearcoatNormalMap = tex;
+    m.ClearcoatRoughnessMap = tex;
+    m.ClearcoatMap = blocked;
+    m.Iridescence = 1;
+    m.Sheen = math.Vec3.UnitX();
+    m.Anisotropy = 0.8;
+    area.Direction = math.Vec3.Create(0,0,-1);
+    area.Intensity = 1;
+    Frame(app,s,c,rt);
+    // A grazing half vector distinguishes the two tangent axes.
+    s.Remove(glass);
+    s.Remove(back);
+    s.Remove(area);
+    var sun = rk.DirectionalLight();
+    sun.Direction = math.Vec3.Create(-0.55,0,-1);
+    s.Add(sun);
+    var brushed = rk.StandardMaterial(0.35,0.35,0.35,1,0.4);
+    card.Surface = brushed;
+    brushed.Anisotropy = 0.9;
+    var along = Frame(app,s,c,rt);
+    brushed.AnisotropyRotation = math.Pi/2;
+    var across = Frame(app,s,c,rt);
+    brushed.AnisotropyRotation = 0;
+    brushed.Iridescence = 1;
+    var iridescent = Frame(app,s,c,rt);
+    if (along!=null) {
+        Check(math.Abs(along.GetPixel(64,64)[0]-across.GetPixel(64,64)[0])>30,"brushed tangent rotation");
+        var p = iridescent.GetPixel(64,64);
+        Check(math.Abs(p[0]-p[1])+math.Abs(p[1]-p[2])>12,"thin film interference");
+    }
+    card.Surface = rk.MatcapMaterial(tex);
+    Frame(app,s,c,rt);
+    card.Surface = rk.ToonMaterial();
+    Frame(app,s,c,rt);
+    tex.Dispose();
+    blocked.Dispose();
+    card.Geometry.Dispose();
+}
+
+def Lake(app: rk.Application, rt: render.RenderTarget) {
+    var s = rk.Scene();
+    s.Background = [0,0,0,1];
+    var c = rk.PerspectiveCamera(52);
+    c.Position = math.Vec3.Create(0,2,5);
+    var plane = rk.Mesh(rk.PlaneGeometry(30,30),rk.MirrorMaterial());
+    plane.Rotation = math.Vec3.Create(-math.Pi/2,0,0);
+    s.Add(plane);
+    var red = rk.Material(1,0,0);
+    red.Unlit = true;
+    var box = rk.Mesh(rk.BoxGeometry(1,1,1),red);
+    box.Position = math.Vec3.Create(0,1,0);
+    s.Add(box);
+    // The virtual camera looks through this submerged object. It must be clipped.
+    var underwater = rk.Material(0,1,0);
+    underwater.Unlit = true;
+    var submerged = rk.Mesh(box.Geometry,underwater);
+    submerged.Position = math.Vec3.Create(0,-1,3.3);
+    s.Add(submerged);
+    var reflection = Frame(app,s,c,rt);
+    if (reflection!=null) {
+        Check(reflection.GetPixel(64,87)[0]>220 && reflection.GetPixel(64,87)[1]<5,"planar reflection");
+    }
+    s.Remove(submerged);
+    var water = rk.WaterMaterial();
+    plane.Surface = water;
+    var a = Frame(app,s,c,rt);
+    water.Time = 2;
+    var b = Frame(app,s,c,rt);
+    if (a!=null) {
+        var delta = 0;
+        for (var i=65; i<115; i+=1) { delta += math.Abs(a.GetPixel(64,i)[0]-b.GetPixel(64,i)[0]); }
+        Check(delta>25,"animated water normals");
+    }
+    plane.Surface = rk.StandardMaterial(0,0,0,0,0.1);
+    var plain = Frame(app,s,c,rt);
+    s.Post.Add(rk.SSR(1));
+    var ssr = Frame(app,s,c,rt);
+    if (ssr!=null) {
+        var gain = 0;
+        for (var i=65; i<110; i+=1) { gain += ssr.GetPixel(64,i)[0]-plain.GetPixel(64,i)[0]; }
+        Check(gain>60,"screen-space ray hit");
+    }
+    plane.Geometry.Dispose();
+    box.Geometry.Dispose();
+}
+
+def Effects(app: rk.Application, rt: render.RenderTarget) {
+    var s = rk.Scene();
+    var c = rk.PerspectiveCamera();
+    s.Background = [0.04,0.04,0.04,1];
+    var exposure = s.Post.Add(rk.AutoExposure(0.18,0.1,8,0));
+    var low = Frame(app,s,c,rt);
+    s.Background = [0.5,0.5,0.5,1];
+    var held = Frame(app,s,c,rt);
+    s.Post.ResetHistory();
+    var reset = Frame(app,s,c,rt);
+    if (low!=null) {
+        Check(math.Abs(low.GetPixel(64,64)[0]-118)<4 && held.GetPixel(64,64)[0]>250 &&
+            math.Abs(reset.GetPixel(64,64)[0]-118)<4,"log average and exposure history");
+    }
+    s.Post.Remove(exposure);
+    var m = rk.Material();
+    m.Unlit = true;
+    var card = rk.Mesh(rk.PlaneGeometry(2,2),m);
+    s.Add(card);
+    s.Post.Add(rk.GTAO());
+    var outline = s.Post.Add(rk.Outline(2,math.Vec3.UnitX()));
+    s.Post.Add(rk.MotionBlur());
+    s.Post.Add(rk.LensFlare());
+    s.Post.Add(rk.LensDistortion(0,0));
+    s.Post.Add(rk.SMAA());
+    var result = Frame(app,s,c,rt);
+    if (result!=null) {
+        var p = result.GetPixel(33,64);
+        Check(p[0]>220 && p[1]<40,"colored outline");
+    }
+    outline.SelectedOnly = true;
+    var plain = Frame(app,s,c,rt);
+    card.Highlighted = true;
+    var highlighted = Frame(app,s,c,rt);
+    if (plain!=null) {
+        Check(plain.GetPixel(33,64)[1]>150 && highlighted.GetPixel(33,64)[1]<40,"selection mask");
+    }
+    card.Position = math.Vec3.Create(0.3,0,0);
+    Frame(app,s,c,rt);
+    Check(app.Graphics.HasHistory(),"motion without TAA");
+    card.Geometry.Dispose();
+}
+
+def main() {
+    var backend = "d3d11";
+    if (os.Args().Length>0) { backend = os.Args()[0]; }
+    var app = rk.Application(128,128,"Visual",backend,"src/shaders",true);
+    try {
+        var rt = render.RenderTarget.Create(app.Device,129,129);
+        Sky(app,rt);
+        Physical(app,rt);
+        Lake(app,rt);
+        Effects(app,rt);
+        rt.Dispose();
+    } finally { app.Close(); }
+    stdio.Console.PrintLine("Visual tests passed ("+backend+")");
+}

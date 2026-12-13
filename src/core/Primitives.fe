@@ -1,0 +1,88 @@
+import math;
+import render;
+import geo from "./Geometry";
+import lighting from "./Lighting";
+
+// One 48-byte instance record for a pixel point, a segment or a camera-facing quad.
+export class Particle {
+    var Position: math.Vec3;
+    var End: math.Vec3;
+    var Color: math.Vec3;
+    var Size: number;
+    var Opacity: number;
+    var Rotation: number;
+    var Velocity: math.Vec3;
+    var Lifetime: number;
+    var Age: number;
+
+    def Particle(p: math.Vec3, color: math.Vec3, opacity: number, size: number) {
+        this.Position = p;
+        this.End = p;
+        this.Color = color;
+        this.Size = size;
+        this.Opacity = opacity;
+    }
+
+    def Pack(bytes: ByteBuffer, offset: number) {
+        var a = this.Opacity;
+        if (this.Lifetime>0) { a *= math.Max(0,1-this.Age/this.Lifetime); }
+        var p = this.Position;
+        var q = this.End;
+        var c = this.Color;
+        math.Vec4.Create(p.X,p.Y,p.Z,this.Size).WriteToBuffer(bytes,offset);
+        math.Vec4.Create(q.X,q.Y,q.Z,this.Rotation).WriteToBuffer(bytes,offset+16);
+        math.Vec4.Create(c.X,c.Y,c.Z,a).WriteToBuffer(bytes,offset+32);
+    }
+}
+
+export class Pass {
+    private var device: render.Device;
+    private var directory: string;
+    private var quad: geo.Geometry;
+    private var params: render.Uniform;
+    private var sampler: render.Uniform;
+    private var shader: render.Shader;
+    private var pipelines: Array<render.Pipeline> = [];
+
+    def Pass(device: render.Device, directory: string) {
+        this.device = device;
+        this.directory = directory;
+        this.params = render.Uniform.Create(device,"u_rkPrimitive","Vec4");
+        this.sampler = render.Uniform.Create(device,"s_rkSprite","Sampler");
+        this.pipelines.SetLength(18);
+    }
+
+    def Draw(kind: string, blend: string, depth: bool, soft: bool, map: render.Texture, world: math.Mat4,
+             count: number, data: ByteBuffer) {
+        var d = this.device;
+        if (this.shader==null) {
+            this.shader = render.Shader.CreateHlsl(d,lighting.Source(this.directory,"Primitive"),
+                lighting.Source(this.directory,"Sprite"));
+            this.quad = geo.Plane(1,1);
+        }
+        var mode = 0;
+        var indices = 1;
+        var topology = kind;
+        if (kind=="lines") { mode = 1; indices = 2; }
+        if (kind=="sprites") { mode = 2; indices = 6; topology = "triangles"; }
+        var mix = 0;
+        if (blend=="additive") { mix = 1; }
+        else if (blend=="premultiplied") { mix = 2; }
+        else if (blend!="alpha") { throw Error("invalid primitive blend"); }
+        var slot = mode+mix*3;
+        var test = "lequal";
+        if (!depth) { slot += 9; test = "none"; }
+        if (this.pipelines[slot]==null) {
+            this.pipelines[slot] = render.Pipeline.Create(d,{Shader:this.shader,Topology:topology,Cull:"none",
+                DepthTest:test,DepthWrite:false,Blend:blend});
+        }
+        var fade = 0;
+        if (soft && mode==2) { fade = 1; }
+        this.quad.Bind(d,0,indices);
+        d.SetTransform(world);
+        d.SetPipeline(this.pipelines[slot]);
+        d.SetUniform(this.params,[mode,mix,fade,0]);
+        d.SetTexture(0,this.sampler,map);
+        d.DrawInstanced(count,48,data);
+    }
+}

@@ -22,6 +22,9 @@ try {
     } else {
         Write-Host 'Testing missing decoder diagnostics. Pass -CodecDirectory to test Draco and KTX2 decoding.'
     }
+    if (!(Test-Path -LiteralPath 'examples/vendor/FeatherWidget/fw/ui.fe')) {
+        throw 'ViewerTests requires FeatherWidget. Run git submodule update --init --recursive'
+    }
     $tests = @(Get-ChildItem -LiteralPath tests -Filter '*Tests.fe' -File | Sort-Object Name)
     if (!$tests.Count) { throw 'No RenderKit tests found' }
     $passed = 0

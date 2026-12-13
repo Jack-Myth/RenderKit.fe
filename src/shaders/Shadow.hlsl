@@ -1,5 +1,7 @@
 // Four float4s per light: world position/type, emission axis/range,
 // linear RGB/intensity, inner and outer cosines/first map/cascade count.
+// Hemisphere uses position for ground color. Area uses range for height
+// and the last vector for the full world-space horizontal edge.
 float4 u_rkLights, u_rkViewDepth;
 float4 u_rkLightData[64];
 float4 u_rkMaps[16]; // bias/normalBias/radius/strength, texel/split or near/fade or far
@@ -38,9 +40,10 @@ float projectedShadow(int slot, float3 p, float3 n) {
     float2 uv = q.xy/q.w*float2(0.5,-0.5)+0.5;
     float depth = q.z/q.w-f.x;
     float stepUV = u_rkMaps[2*slot+1].x;
+    if (dot(n,n)==0) return lerp(1,comparePlane(slot,uv,depth),f.w);
     if (f.z==0) return lerp(1,comparePlane(slot,(floor(uv/stepUV)+0.5)*stepUV,depth),f.w);
     // Each hardware comparison already integrates a bilinear 2x2 footprint.
-    int extent = int(ceil(f.z/2));
+    int extent = clamp(int(ceil(f.z/2)),1,4);
     float total = 0, visible = 0;
     [loop] for (int y=-extent; y<=extent; ++y) {
         [loop] for (int x=-extent; x<=extent; ++x) {
@@ -79,6 +82,7 @@ float pointShadow(int slot, float3 delta, float3 n) {
 
 float shadowAt(int i, float3 p, float3 n, float receiver, out int layer) {
     float4 params = u_rkLightData[i*4+3];
+    if (u_rkLightData[i*4].w>=3) { layer = -1; return 1; }
     int slot = int(params.z);
     layer = -1;
     if (slot<0 || receiver==0) return 1;
@@ -91,7 +95,7 @@ float shadowAt(int i, float3 p, float3 n, float receiver, out int layer) {
     layer = 0;
     if (params.w==1) return projectedShadow(slot,p,n);
     float z = dot(u_rkViewDepth,float4(p,1));
-    [loop] for (int j=0; j<int(params.w); ++j) {
+    [loop] for (int j=0; j<min(4,int(params.w)); ++j) {
         float2 cut = u_rkMaps[2*(slot+j)+1].yz;
         if (z>cut.x) continue;
         layer = j;
@@ -128,18 +132,33 @@ float3 shadowDebug(float3 p, float3 n, float receiver) {
     return tint*(0.07+0.93*visible);
 }
 
-float3 incident(int i, float3 p, float3 n, float receiver, out float3 l) {
+int samplesForLight(int i) { return u_rkLightData[4*i].w==4 ? 16 : 1; }
+float3 hemisphere(int i,float3 n) {
+    float4 c = u_rkLightData[i*4+2];
+    return lerp(u_rkLightData[i*4].xyz,c.rgb,0.5+0.5*dot(n,u_rkLightData[i*4+1].xyz))*c.w;
+}
+
+float3 incident(int i, int j, float3 p, float3 n, out float3 l) {
     float4 source = u_rkLightData[4*i];
     float4 axis = u_rkLightData[4*i+1];
     float4 color = u_rkLightData[4*i+2];
     l = -axis.xyz;
     float amount = color.w;
     if (source.w!=0) {
+        // Midpoint quadrature over a one-sided rectangular emitter.
+        if (source.w==4) {
+            float3 x = u_rkLightData[i*4+3].xyz;
+            float3 y = normalize(cross(axis.xyz,x))*axis.w;
+            float2 st = (float2(j%4,j/4)+0.5)/4-0.5;
+            source.xyz += x*st.x+y*st.y;
+            amount *= length(x)*axis.w/16;
+        }
         float3 delta = source.xyz-p;
         float d2 = dot(delta,delta);
         l = delta*rsqrt(max(d2,1e-12));
         amount /= max(d2,1e-4);
-        if (axis.w>0) {
+        if (source.w==4) amount *= saturate(dot(-l,axis.xyz));
+        else if (axis.w>0) {
             float ratio = d2/(axis.w*axis.w);
             amount *= saturate(1-ratio*ratio);
         }
@@ -150,6 +169,5 @@ float3 incident(int i, float3 p, float3 n, float receiver, out float3 l) {
         }
     }
     if (amount<=0 || dot(n,l)<=0) return 0;
-    int layer;
-    return color.rgb*amount*shadowAt(i,p,n,receiver,layer);
+    return color.rgb*amount;
 }
