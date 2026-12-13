@@ -1,3 +1,4 @@
+import resources from "./Assets";
 import render;
 import math;
 import os;
@@ -11,7 +12,7 @@ export def RequireBackend(b: string) {
 }
 
 export def Source(directory: string, name: string) {
-    return stdio.IO.ReadAllText(stdio.Paths.Join(directory,name+".hlsl"));
+    return resources.Hlsl(stdio.Paths.Join(directory,name+".hlsl"));
 }
 
 export def Surface(device: render.Device, directory: string, pixel: string) {

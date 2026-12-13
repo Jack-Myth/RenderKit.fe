@@ -1,0 +1,186 @@
+import rk from "../../src/RenderKit";
+import math;
+import render;
+import os;
+import stdio;
+
+// All blocks, including the moving ripples, share one cube and one PBR material.
+class Blocks {
+    var Matrices: Array<math.Mat4> = [];
+    var Colors: Array<math.Vec3> = [];
+    var Water: Array<number> = [];
+
+    def Add(x: number,y: number,z: number,w: number,h: number,d: number,color: math.Vec3) {
+        this.Matrices.Add(math.Mat4.TRS(math.Vec3.Create(x,y,z),math.Quat.Identity(),math.Vec3.Create(w,h,d)));
+        this.Colors.Add(color);
+    }
+
+    def Build() {
+        var batch = rk.InstancedMesh(rk.BoxGeometry(),rk.StandardMaterial(1,1,1,0,0.81),this.Matrices.Length);
+        for (var i=0; i<this.Matrices.Length; i+=1) {
+            batch.SetMatrixAt(i,this.Matrices[i]);
+            batch.SetColorAt(i,this.Colors[i]);
+        }
+        return batch;
+    }
+
+    def Ripple(batch: rk.InstancedMesh, t: number) {
+        for (var i=0; i<this.Water.Length; i+=1) {
+            var id = this.Water[i];
+            var m = this.Matrices[id];
+            var wave = math.Sin(t*2.6+i*13);
+            var delta = math.Vec3.Create(0,0.015*wave,math.Sin(t*1.7+i*2)*0.21);
+            batch.SetMatrixAt(id,math.Mat4.Translate(delta).Mul(m));
+            batch.SetColorAt(id,this.Colors[id].Scale(0.84+0.5*wave));
+        }
+    }
+}
+
+def Noise(x: number,z: number) {
+    var f = math.Sin(x*63.81+z*13.47+11)*47168.45;
+    return f-math.Floor(f);
+}
+
+def River(z: number) { return 5.3*math.Sin(z*0.25); }
+
+def Landscape() {
+    var b = Blocks();
+    var bark = math.Vec3.Create(0.23,0.079,0.026);
+    for (var i=0; i<40; i+=1) {
+        for (var j=0; j<40; j+=1) {
+            var x = i-19.5;
+            var z = j-19.5;
+            var bank = math.Abs(x-River(z));
+            var n = Noise(x,z);
+            var shade = 0.83+0.22*n;
+            if (bank<3.25) {
+                var water = math.Vec3.Create(0.012,0.39,0.54);
+                if (bank<1.9) { water = math.Vec3.Create(0.012,0.245,0.45); }
+                b.Add(x,-1.5,z,1,3,1,water.Scale(shade));
+                if (n>0.8) {
+                    b.Water.Add(b.Matrices.Length);
+                    b.Add(x,0.044,z,0.54,0.048,0.115,math.Vec3.Create(0.48,0.94,0.97));
+                }
+                continue;
+            }
+            var ridge = 0.65+0.26*math.Sin(0.28*x+0.15*z)+0.16*math.Cos(0.54*z);
+            var h = math.Max(0.4,math.Floor((bank-3)*ridge*0.95)*0.4);
+            if (z<0) { h += math.Floor(-z*0.12*math.Min(1,(bank-3)/5))*0.8; }
+            var surface = math.Vec3.Create(0.42,0.65,0.095);
+            if (bank<4.5) { surface = math.Vec3.Create(0.93,0.69,0.33); }
+            if (h>3.6) { surface = math.Vec3.Create(0.26,0.39,0.4); }
+            if (h>5.5) { surface = math.Vec3.Create(0.83,0.95,1); }
+            b.Add(x,(h-3.38)/2,z,1,h+2.62,1,math.Vec3.Create(0.29,0.14,0.083).Scale(shade));
+            b.Add(x,h-0.19,z,1,0.38,1,surface.Scale(shade));
+            if (bank>5 && h<4.8 && n<0.18 && math.Abs(z)>1.4) {
+                var s = 0.62+0.67*Noise(z,x);
+                b.Add(x,h+0.6*s,z,0.32*s,1.2*s,0.32*s,bark);
+                var leaves = math.Vec3.Create(0.027,0.28,0.126);
+                if (Noise(i,j)>0.76) { leaves = math.Vec3.Create(0.91,0.22,0.024); }
+                for (var k=0; k<3; k+=1) {
+                    var size = s*(1.62-k*0.46);
+                    b.Add(x,h+s*(1.47+0.85*k),z,size,s*1.04,size,leaves.Scale(0.7+k*0.35));
+                }
+            }
+        }
+    }
+    for (var i=0; i<21; i+=1) {
+        var x = (i-10)*0.5;
+        var y = 0.52+0.58*math.Sin(i*math.Pi/20);
+        b.Add(x,y,0,0.47,0.25,1.9,math.Vec3.Create(0.78,0.32,0.075));
+        for (var side=-1; side<=1; side+=2) {
+            if (i%5==0) { b.Add(x,(y+1)/2,side*0.85,0.22,y+1,0.22,bark); }
+            b.Add(x,y+0.84,side*0.85,0.52,0.16,0.19,math.Vec3.Create(0.85,0.12,0.035));
+        }
+    }
+    return b;
+}
+
+def main() {
+    var args = os.Args();
+    var capture = args.Length>0 && args[0]=="capture";
+    if (capture && args.Length<2) { throw Error("capture requires an output path"); }
+    var backend = "d3d11";
+    if (capture && args.Length>2) { backend = args[2]; }
+    var app = rk.Application(1200,760,"RenderKit   /   Valley    F  Lens    D  Buffers    T  TAA    A  Pause    S  Shadows",backend,capture);
+    try {
+        var scene = rk.Scene();
+        scene.Background = [0.35,0.62,0.78,1];
+        var lens = (args.Length>0 && args[0]=="lens") || (args.Length>3 && args[3]=="lens");
+        var temporal = scene.Post.Add(rk.TAA());
+        temporal.Enabled = false;
+        var ambient = scene.Post.Add(rk.SSAO(1.45,1.25));
+        var optics = scene.Post.Add(rk.DepthOfField(78,475,1.35));
+        optics.NearBlur = 18;
+        optics.FarBlur = 18;
+        var grade = scene.Post.Add(rk.ColorGrade());
+        grade.WhiteBalance = math.Vec3.Create(1.15,1,0.88);
+        grade.Contrast = 1.055;
+        scene.Post.Add(rk.ToneMapping());
+        var edges = scene.Post.Add(rk.FXAA());
+        scene.ShadowBudget = 1;
+        scene.Environment = app.Assets.LoadHdr("shared://environments/Studio.hdr");
+        scene.EnvironmentIntensity = 0.54;
+        var sun = rk.DirectionalLight();
+        sun.Direction = math.Vec3.Create(0.57,-1,-0.33);
+        sun.Color = math.Vec3.Create(1,0.86,0.68);
+        sun.Intensity = 3.4;
+        sun.Shadow = rk.Shadow();
+        sun.Shadow.Size = 62;
+        sun.Shadow.Depth = 88;
+        sun.Shadow.Radius = 1;
+        sun.Shadow.Bias = 0.0009;
+        sun.Shadow.NormalBias = 0.035;
+        scene.Add(sun);
+        var blocks = Landscape();
+        var batch = blocks.Build();
+        scene.Add(batch);
+        var camera = rk.OrthographicCamera(45,1,160);
+        camera.Position = math.Vec3.Create(38,43,54);
+        camera.Target = math.Vec3.Create(0,1.9,0);
+        var controls = rk.OrbitControls(camera);
+        var updateLens = true;
+        var views: Array<string> = ["color","depth","normals","motion"];
+        var view = 0;
+        var time = 0;
+        var paused = false;
+        while (capture || app.Poll(controls)) {
+            if (app.WasPressed("F")) { lens = !lens; updateLens = true; }
+            if (app.WasPressed("D")) {
+                view = (view+1)%views.Length;
+                scene.Post.Output = views[view];
+            }
+            if (app.WasPressed("T")) { temporal.Enabled = !temporal.Enabled; }
+            if (updateLens) {
+                updateLens = false;
+                ambient.Enabled = lens;
+                grade.Enabled = lens;
+                optics.Enabled = lens;
+                camera.OrthoHeight = 45;
+                if (lens) { camera.OrthoHeight = 18; }
+                scene.Post.ResetHistory();
+            }
+            edges.Enabled = lens && !temporal.Enabled;
+            if (app.WasPressed("S")) { scene.ShadowBudget = 1-scene.ShadowBudget; }
+            if (app.WasPressed("A")) { paused = !paused; }
+            if (!paused) {
+                time += app.DeltaTime;
+                blocks.Ripple(batch,time);
+            }
+            if (capture) {
+                var rt = render.RenderTarget.Create(app.Device,2400,1520);
+                app.Device.BeginFrame();
+                try { app.Graphics.Render(scene,camera,rt); }
+                finally { app.Device.EndFrame(); }
+                if (app.Graphics.DrawCalls!=1 || app.Graphics.ShadowDrawCalls!=1) { throw Error("expected two draws"); }
+                stdio.Console.PrintLine(batch.Count());
+                rt.ReadImage().SampleRect(0,0,2400,1520,1200,760).SavePng(args[1]);
+                rt.Dispose();
+                break;
+            }
+            app.Render(scene,camera);
+        }
+        batch.Geometry.Dispose();
+        scene.Environment.Dispose();
+    } finally { app.Close(); }
+}

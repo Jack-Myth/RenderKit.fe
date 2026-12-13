@@ -96,7 +96,7 @@ def Layers(app: rk.Application, target: render.RenderTarget) {
     var delta = 0;
     for (var x=32; x<96; x+=1) { delta += math.Abs(a.GetPixel(x,64)[0]-b.GetPixel(x,64)[0]); }
     Check(delta>500,"screen-space refraction changes with IOR");
-    var sky = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
+    var sky = render.Texture.LoadHdr(app.Device,"examples/shared/environments/Studio.hdr");
     scene.Remove(paper);
     scene.Environment = sky;
     scene.EnvironmentIntensity = 1;
@@ -202,7 +202,7 @@ def Colors(app: rk.Application, target: render.RenderTarget) {
 def main() {
     var backend = "d3d11";
     if (os.Args().Length>0) { backend = os.Args()[0]; }
-    var app = rk.Application(128,128,"Materials",backend,"src/shaders",true);
+    var app = rk.Application(128,128,"Materials",backend,true);
     try {
         Import(app.Device);
         if (backend!="noop") {

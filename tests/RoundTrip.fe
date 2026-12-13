@@ -1,0 +1,79 @@
+import rk from "../src/RenderKit";
+import render;
+import math;
+import stdio;
+import os;
+import json;
+
+def Check(ok: bool, label: string) {
+    if (!ok) { throw Error("Blender round trip: "+label); }
+}
+
+def Skinned(node: rk.Group): rk.Mesh {
+    if (node is rk.Mesh && (node as rk.Mesh).Skin!=null) { return node as rk.Mesh; }
+    for (var i=0; i<node.ChildCount(); i+=1) {
+        var mesh = Skinned(node.Child(i));
+        if (mesh!=null) { return mesh; }
+    }
+    return null;
+}
+
+def main() {
+    var backend = os.Args()[0];
+    var reference = json.Parse(stdio.IO.ReadAllText(".work/roundtrip/reference.json")) as object;
+    var app = rk.Application(256,128,"Blender round trip",backend,true);
+    try {
+        var doc = render.GltfDocument.Load(".work/roundtrip/Koi.glb");
+        var model = rk.ImportGltf(app.Device,doc);
+        var fish = Skinned(model);
+        Check(fish!=null && fish.Skin.Joints.Length>=4 && fish.Geometry.MorphCount==2,"skin and morph channels");
+        var map = fish.Surface.Map;
+        Check(map!=null && map.Width==(reference.width as number) && map.Height==(reference.height as number),"embedded texture");
+        var source = render.GltfDocument.Load("examples/Koi/assets/models/Koi.glb").GetImage(0);
+        var image = doc.GetImage(0);
+        for (var y=1; y<image.Height; y+=9) {
+            for (var x=1; x<image.Width; x+=11) {
+                var a = source.GetPixel(x,y);
+                var b = image.GetPixel(x,y);
+                for (var k=0; k<3; k+=1) { Check(math.Abs(a[k]-b[k])<=2,"texture color"); }
+            }
+        }
+        var scene = rk.Scene();
+        scene.Add(model);
+        scene.Add(rk.HemisphereLight());
+        var c = rk.OrthographicCamera(2.6);
+        c.Position = math.Vec3.Create(0,6,0);
+        c.Up = math.Vec3.Create(0,0,-1);
+        var target = render.RenderTarget.Create(app.Device,256,128);
+        Check(model.Animations.Length>0,"animation clips");
+        var clip = rk.CombineClips("roundtrip",model.Animations);
+        Check(math.Abs(clip.Duration-4)<0.001,"exported timeline");
+        model.Mixer.Play(clip,false);
+        var samples = reference.samples as Array;
+        Check(samples.Length==6,"sample count");
+        for (var i=0; i<samples.Length; i+=1) {
+            var sample = samples[i] as object;
+            model.Mixer.Seek(sample.seconds as number);
+            var weights = sample.weights as Array;
+            for (var j=0; j<2; j+=1) {
+                Check(math.Abs(fish.Weights[j]-(weights[j] as number))<0.001,"fin weight");
+            }
+            var bones = sample.bones as Array;
+            for (var j=0; j<bones.Length; j+=1) {
+                var data = bones[j] as object;
+                var joint = model.Find(data.name as string);
+                Check(joint!=null && fish.Skin.Joints.Contains(joint),"bound joint "+(data.name as string));
+                var xyz = data.position as Array;
+                var expected = math.Vec3.Create(xyz[0] as number,xyz[1] as number,xyz[2] as number);
+                Check(joint.LocalToWorld(math.Vec3.Zero()).Sub(expected).Length()<0.001,"bone pose "+joint.Name);
+            }
+            app.Device.BeginFrame();
+            try { app.Graphics.Render(scene,c,target); }
+            finally { app.Device.EndFrame(); }
+            Check(app.Graphics.DrawCalls>0,"skinned mesh submission");
+        }
+        target.Dispose();
+        model.Dispose();
+    } finally { app.Close(); }
+    stdio.Console.PrintLine("Blender round trip passed ("+backend+")");
+}

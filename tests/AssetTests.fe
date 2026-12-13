@@ -119,7 +119,7 @@ def main() {
     var backend = "d3d11";
     if (os.Args().Length>0) { backend = os.Args()[0]; }
     Geometry();
-    var app = rk.Application(128,128,"Assets",backend,"src/shaders",true);
+    var app = rk.Application(128,128,"Assets",backend,true);
     try {
         AsyncLoad(app.Device);
         Texture(app,backend!="noop");

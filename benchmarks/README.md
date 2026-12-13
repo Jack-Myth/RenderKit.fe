@@ -3,8 +3,8 @@
 在 RenderKit.fe 根目录运行以下命令。脚本会从系统读取 CPU、显示适配器和驱动版本，连同结果以 JSON 输出。可通过 `-Feather` 指定与 render 模块配套的可执行文件。
 
 ```powershell
-.\benchmarks\Run.ps1 -Backend d3d11
-.\benchmarks\Run.ps1 -Backend d3d12
+.\scripts\Benchmark.ps1 -Backend d3d11
+.\scripts\Benchmark.ps1 -Backend d3d12
 ```
 
 [Scene.fe](Scene.fe) 将相同的 1,024 根六棱柱分别作为独立 Mesh 和单个 InstancedMesh 渲染。两组共享相同的相机参数、几何布局、PBR 材质参数与单级 1024² 方向光阴影。所有物体都在两个视锥内。每组先预热 30 帧，再测 120 帧。固定 1280 × 720 离屏目标，关闭垂直同步。统计从 BeginFrame 前到 EndFrame 返回的墙钟时间，包含提交与可能的队列等待。没有逐帧等待 GPU 完工，不能将该时间直接换算成显示帧率。

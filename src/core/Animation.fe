@@ -68,6 +68,7 @@ class Track {
         if (values.Length != expected) { throw Error("wrong number of animation values"); }
     }
 
+    def Target() { return this.target; }
     def Conflicts(other: Track) { return other.Matches(this.target,this.path); }
 
     def Matches(node: Transform, path: string) { return this.target == node && this.path == path; }
@@ -95,7 +96,16 @@ class Track {
              + this.values[i+3*k]*u*u*(1+2*v)-this.values[i+2*k]*dt*u*u*v;
     }
 
-    private def ApplyRotation(value: math.Quat, alpha: number) {
+    private def ApplyRotation(value: math.Quat, alpha: number, additive: bool) {
+        if (additive) {
+            var rest = this.restRotation;
+            if (rest==null) { rest = math.Quat.Identity(); }
+            var current = this.target.Quaternion;
+            if (current==null) { current = math.Quat.Identity(); }
+            var delta = rest.Inverse().Mul(value).Normalize();
+            this.target.Quaternion = current.Mul(math.Quat.Identity().Slerp(delta,alpha)).Normalize();
+            return;
+        }
         if (alpha < 1) {
             var from = this.target.Quaternion;
             if (from == null) { from = math.Quat.Identity(); }
@@ -104,8 +114,8 @@ class Track {
         this.target.Quaternion = value;
     }
 
-    def Sample(time: number, alpha: number) {
-        if (alpha <= 0) { return; }
+    def Sample(time: number, alpha: number, additive = false, extract = false): math.Vec3 {
+        if (alpha <= 0) { return null; }
         // Find the last key at or before time, clamping each channel independently.
         var left = 0;
         var right = this.times.Length;
@@ -125,20 +135,45 @@ class Track {
         }
         if (this.path == "weights") {
             for (var k=0; k<this.width; k+=1) {
-                this.target.Weights[k] = math.Lerp(this.target.Weights[k],this.Component(offset+k,u,dt),alpha);
+                var value = this.Component(offset+k,u,dt);
+                if (additive) { this.target.Weights[k] += (value-this.restWeights[k])*alpha; }
+                else { this.target.Weights[k] = math.Lerp(this.target.Weights[k],value,alpha); }
             }
         } else if (this.path == "rotation" && this.mode == "LINEAR" && u>0) {
-            this.ApplyRotation(this.QuaternionAt(offset).Slerp(this.QuaternionAt(offset+4),u),alpha);
+            this.ApplyRotation(this.QuaternionAt(offset).Slerp(this.QuaternionAt(offset+4),u),alpha,additive);
         } else {
             var x = this.Component(offset,u,dt);
             var y = this.Component(offset+1,u,dt);
             var z = this.Component(offset+2,u,dt);
             if (this.path == "rotation") {
-                this.ApplyRotation(math.Quat.Create(x,y,z,this.Component(offset+3,u,dt)).Normalize(),alpha);
-            } else if (this.path == "translation") {
-                this.target.Position = this.target.Position.Lerp(math.Vec3.Create(x,y,z),alpha);
-            } else { this.target.Scale = this.target.Scale.Lerp(math.Vec3.Create(x,y,z),alpha); }
+                this.ApplyRotation(math.Quat.Create(x,y,z,this.Component(offset+3,u,dt)).Normalize(),alpha,additive);
+            } else {
+                var value = math.Vec3.Create(x,y,z);
+                if (extract) { return value; }
+                var translation = this.path=="translation";
+                var current = this.target.Scale;
+                if (translation) { current = this.target.Position; }
+                if (additive) { value = current.Add(value.Sub(this.restVector).Scale(alpha)); }
+                else { value = current.Lerp(value,alpha); }
+                if (translation) { this.target.Position = value; }
+                else { this.target.Scale = value; }
+            }
         }
+        return null;
+    }
+}
+
+export class PlaybackEvent {
+    var Kind: string;
+    var Name: string;
+    var Time: number;
+    var Direction: number;
+
+    def PlaybackEvent(kind: string, name: string, at: number, direction: number) {
+        this.Kind = kind;
+        this.Name = name;
+        this.Time = at;
+        this.Direction = direction;
     }
 }
 
@@ -146,6 +181,47 @@ export class Clip {
     var Name: string;
     var Duration: number;
     private var tracks: Array<Track> = [];
+    private var markers: Array<PlaybackEvent> = [];
+
+    def AddMarker(at: number, name: string) {
+        if (!math.IsFinite(at) || at<0 || at>this.Duration || name=="") { throw Error("invalid animation marker"); }
+        var i = this.markers.Length;
+        while (i>0 && this.markers[i-1].Time>at) { i -= 1; }
+        this.markers.Insert(i,PlaybackEvent("marker",name,at,0));
+    }
+
+    // The start is exclusive except when entering a new loop at its boundary.
+    def Markers(from: number, to: number, sign: number, includeStart: bool, events: Array<PlaybackEvent>) {
+        for (var i=0; i<this.markers.Length; i+=1) {
+            var j = i;
+            if (sign<0) { j = this.markers.Length-1-i; }
+            var m = this.markers[j];
+            if ((sign*(m.Time-from)>0 || (includeStart && m.Time==from)) && sign*(m.Time-to)<=0) {
+                events.Add(PlaybackEvent("marker",m.Name,m.Time,sign));
+            }
+        }
+    }
+
+    // A snapshot of track bindings. Keep the original clock even if a longer
+    // channel belongs to the excluded part of the hierarchy.
+    def Filter(nodes: Array<Transform>, exclude: bool): Clip {
+        var result = Clip();
+        result.Name = this.Name;
+        result.Duration = this.Duration;
+        result.markers = this.markers.Slice(0);
+        for (var i=0; i<this.tracks.Length; i+=1) {
+            var t = this.tracks[i];
+            if (nodes.Contains(t.Target())!=exclude) { result.tracks.Add(t); }
+        }
+        return result;
+    }
+
+    def Translation(node: Transform): Track {
+        for (var i=0; i<this.tracks.Length; i+=1) {
+            if (this.tracks[i].Matches(node,"translation")) { return this.tracks[i]; }
+        }
+        return null;
+    }
 
     def Add(node: Transform, path: string, times: Array<number>, values: Array<number>, mode = "LINEAR") {
         if (node == null) { throw Error("expected animation target"); }
@@ -172,13 +248,20 @@ export class Clip {
         }
         for (var i=0; i<other.tracks.Length; i+=1) { this.tracks.Add(other.tracks[i]); }
         this.Duration = math.Max(this.Duration,other.Duration);
+        for (var i=0; i<other.markers.Length; i+=1) {
+            this.AddMarker(other.markers[i].Time,other.markers[i].Name);
+        }
     }
 
     def Count() { return this.tracks.Length; }
     def At(index: number) { return this.tracks[index]; }
 
-    def Sample(seconds: number, weight = 1) {
-        for (var i=0; i<this.tracks.Length; i+=1) { this.tracks[i].Sample(seconds,weight); }
+    def Sample(seconds: number, weight = 1, additive = false, root: Transform = null) {
+        for (var i=0; i<this.tracks.Length; i+=1) {
+            var track = this.tracks[i];
+            if (root!=null && track.Matches(root,"translation")) { continue; }
+            track.Sample(seconds,weight,additive);
+        }
     }
 
     def Reset() {
@@ -200,15 +283,48 @@ class Action {
         if (reverse) { this.Time = clip.Duration; }
     }
 
-    def Advance(step: number): bool {
+    var Ended = false;
+    var Displacement: math.Vec3;
+
+    def Advance(step: number, events: Array<PlaybackEvent>, root: Transform, emit: bool) {
         var duration = this.Source.Duration;
-        var t = this.Time+step;
+        var before = this.Time;
+        var t = before+step;
+        var cycles = 0;
+        var direction = 1;
+        if (step<0) { direction = -1; }
         if (this.Loop && duration>0) {
-            this.Time = t-math.Floor(t/duration)*duration;
-            return false;
+            cycles = math.Floor(t/duration);
+            if (step<0) { cycles = math.Ceil(t/duration)-1; }
+            this.Time = t-cycles*duration;
+        } else {
+            this.Time = math.Clamp(t,0,duration);
         }
-        this.Time = math.Clamp(t,0,duration);
-        return duration==0 || (t>=duration && step>0) || (t<=0 && step<0);
+        if (root!=null) {
+            this.Displacement = math.Vec3.Zero();
+            var track = this.Source.Translation(root);
+            if (track!=null) {
+                this.Displacement = track.Sample(this.Time,1,false,true).Sub(track.Sample(before,1,false,true));
+                if (cycles!=0) {
+                    var span = track.Sample(duration,1,false,true).Sub(track.Sample(0,1,false,true));
+                    this.Displacement = this.Displacement.Add(span.Scale(cycles));
+                }
+            }
+        }
+        if (emit) {
+            var end = duration;
+            var start = 0;
+            if (step<0) { end = 0; start = duration; }
+            for (var i=0; i<math.Abs(cycles); i+=1) {
+                this.Source.Markers(before,end,direction,i>0,events);
+                events.Add(PlaybackEvent("loop",this.Source.Name,end,direction));
+                before = start;
+            }
+            this.Source.Markers(before,this.Time,direction,cycles!=0,events);
+            var done = duration==0 || (!this.Loop && this.Time==end);
+            if (done && !this.Ended) { events.Add(PlaybackEvent("end",this.Source.Name,end,direction)); }
+            this.Ended = done;
+        }
     }
 }
 
@@ -218,7 +334,8 @@ class Channel {
     var Tracks: Array<Track> = [];
     var Actions: Array<Action> = [];
 
-    def Apply(weight: number) {
+    def Apply(weight: number, additive: bool, root: Transform) {
+        if (root!=null && this.Tracks[0].Matches(root,"translation")) { return; }
         var total = 0;
         for (var i=0; i<this.Actions.Length; i+=1) { total += this.Actions[i].Weight; }
         var accumulated = math.Max(0,1-total*weight);
@@ -227,13 +344,24 @@ class Channel {
             var portion = action.Weight*weight;
             if (portion>0) {
                 accumulated += portion;
-                this.Tracks[i].Sample(action.Time,portion/accumulated);
+                if (additive) { this.Tracks[i].Sample(action.Time,portion,true); }
+                else { this.Tracks[i].Sample(action.Time,portion/accumulated); }
             }
         }
     }
 }
 
 export class Layer {
+    var Additive = false;
+    var Root: Transform;
+    var RootDelta: math.Vec3;
+    def Layer() { this.RootDelta = math.Vec3.Zero(); }
+    var Events: Array<PlaybackEvent> = [];
+
+    def BeginStep() {
+        this.Events.SetLength(0);
+        this.RootDelta = math.Vec3.Zero();
+    }
     var Playing = false;
     var Speed = 1;
     var Weight = 1;
@@ -269,6 +397,7 @@ export class Layer {
     }
 
     def Clear() {
+        this.BeginStep();
         this.actions.SetLength(0);
         this.channels.SetLength(0);
         this.duration = 0;
@@ -276,6 +405,7 @@ export class Layer {
     }
 
     def Start(clip: Clip, loop: bool, seconds: number) {
+        this.BeginStep();
         if (seconds == 0) { this.Clear(); }
         this.duration = seconds;
         this.elapsed = 0;
@@ -302,26 +432,34 @@ export class Layer {
         if (this.actions.Length == 0) { throw Error("no active animation clip"); }
         if (!math.IsFinite(seconds)) { throw Error("invalid animation time"); }
         var current = this.actions[this.actions.Length-1];
+        this.BeginStep();
+        current.Ended = false;
         current.Time = math.Clamp(seconds,0,current.Source.Duration);
     }
 
-    def Advance(delta: number) {
-        if (!this.Playing || this.actions.Length == 0 || delta == 0) { return; }
+    private def Step(delta: number) {
         var last = this.actions.Length-1;
         var current = this.actions[last];
-        var ended = false;
-        if (this.Speed != 0) {
-            var step = delta*this.Speed;
-            if (!math.IsFinite(step)) { throw Error("invalid animation speed"); }
-            for (var i=0; i<=last; i+=1) { ended = this.actions[i].Advance(step); }
-        }
+        var t = 1;
         if (this.duration>0) {
             this.elapsed += delta;
-            var t = math.Min(this.elapsed/this.duration,1);
-            for (var i=0; i<last; i+=1) {
-                this.actions[i].Weight = this.actions[i].StartWeight*(1-t);
+            t = math.Min(this.elapsed/this.duration,1);
+        }
+        var step = delta*this.Speed;
+        for (var i=0; i<=last; i+=1) {
+            var action = this.actions[i];
+            var previous = action.Weight;
+            if (i==last) { action.Weight = t; }
+            else { action.Weight = action.StartWeight*(1-t); }
+            if (step==0) { continue; }
+            // Only the incoming clip emits events during a transition.
+            action.Advance(step,this.Events,this.Root,i==last);
+            if (this.Root!=null) {
+                var mix = this.Weight*(previous+action.Weight)*0.5;
+                this.RootDelta = this.RootDelta.Add(action.Displacement.Scale(mix));
             }
-            current.Weight = t;
+        }
+        if (this.duration>0) {
             if (t>=1) {
                 this.channels.SetLength(0);
                 this.actions.SetLength(0);
@@ -329,16 +467,26 @@ export class Layer {
                 this.duration = 0;
             }
         }
-        if (ended && this.duration == 0) { this.Playing = false; }
+        if (current.Ended && this.duration == 0) { this.Playing = false; }
+    }
+
+    def Advance(delta: number) {
+        if (!this.Playing || this.actions.Length==0 || delta==0) { return; }
+        var remaining = this.duration-this.elapsed;
+        if (remaining>0 && delta>remaining) {
+            this.Step(remaining);
+            delta -= remaining;
+        }
+        if (this.Playing) { this.Step(delta); }
     }
 
     def Apply() {
         if (this.actions.Length == 0 || this.Weight==0) { return; }
         if (this.duration == 0) {
             var current = this.actions[0];
-            current.Source.Sample(current.Time,this.Weight);
+            current.Source.Sample(current.Time,this.Weight,this.Additive,this.Root);
         } else {
-            for (var i=0; i<this.channels.Length; i+=1) { this.channels[i].Apply(this.Weight); }
+            for (var i=0; i<this.channels.Length; i+=1) { this.channels[i].Apply(this.Weight,this.Additive,this.Root); }
         }
     }
 }
@@ -399,9 +547,11 @@ export class Mixer {
     }
 
     def Update(delta: number) {
+        for (var i=0; i<this.layers.Length; i+=1) { this.layers[i].BeginStep(); }
         if (this.Paused) { return; }
         if (!math.IsFinite(delta) || delta<0) { throw Error("expected nonnegative delta seconds"); }
         for (var i=0; i<this.layers.Length; i+=1) {
+            if (!math.IsFinite(delta*this.layers[i].Speed)) { throw Error("invalid animation speed"); }
             var weight = this.layers[i].Weight;
             if (!math.IsFinite(weight) || weight<0 || weight>1) { throw Error("invalid animation layer weight"); }
         }

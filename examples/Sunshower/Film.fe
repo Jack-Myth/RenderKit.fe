@@ -1,0 +1,251 @@
+// The same absolute time drives playback, scrubbing and background captures.
+import math;
+import rk from "../../src/RenderKit";
+import text;
+
+export var Cuts: Array<number> = [0,6,10,14,18,22,26,31,36,40,45,49,55,60];
+export var Titles: Array<string> = ["晴浦港","潮風丸","海鸥","放学后","避雨","海风","驾驶舱","渔协","候船室","海玻璃","灯塔","出港","太阳雨"];
+
+def V(x: number,y: number,z: number) { return math.Vec3.Create(x,y,z); }
+def Ease(a: number,b: number,t: number) {
+    var q = math.Clamp((t-a)/(b-a),0,1);
+    return q*q*(3-2*q);
+}
+def Span(a: number,b: number,u: number) { return a+(b-a)*u; }
+def Mix(a: math.Vec3,b: math.Vec3,u: number) { return a.Add(b.Sub(a).Scale(u)); }
+def Pulse(z: number) { return math.Exp(-z*z); }
+
+export class Film {
+    var Free = false;
+    var Playing = true;
+    var Visible = false;
+    var Time = 0;
+    var Shot = 0;
+    var Cycle = 0;
+    var Camera = rk.PerspectiveCamera(30,0.24,320);
+    var Orbit: rk.OrbitControls;
+    var Scene: rk.Scene;
+    var Boats: Array<rk.Group> = [];
+    var Birds: Array<rk.Group> = [];
+    var Floats: Array<rk.Group> = [];
+    var Schools: Array<rk.Group> = [];
+    var Cat: rk.Group;
+    var Head: rk.Group;
+    var Sail: rk.Group;
+    var Water: rk.ShaderMaterial;
+    var Paint: rk.ShaderMaterial;
+    var Glass: rk.ShaderMaterial;
+    var startled = -12;
+    var scattered = -12;
+
+    def Film(scene: rk.Scene,paint: rk.ShaderMaterial,glass: rk.ShaderMaterial,water: rk.ShaderMaterial) {
+        this.Scene = scene;
+        this.Paint = paint;
+        this.Glass = glass;
+        this.Water = water;
+        this.Orbit = rk.OrbitControls(this.Camera);
+        this.Orbit.MinDistance = 0.17;
+        this.Orbit.MaxDistance = 82;
+        for (var i=0; i<6; i+=1) {
+            var key = text.FormatInt(i);
+            var bird = scene.Find("bird"+key);
+            this.Birds.Add(bird);
+            for (var j=0; j<2; j+=1) { bird.Add(scene.Find("wing"+text.FormatInt(i*2+j))); }
+            if (i<3) {
+                this.Boats.Add(scene.Find("boat"+key));
+                this.Schools.Add(scene.Find("school"+key));
+            }
+            if (i<5) { this.Floats.Add(scene.Find("float"+key)); }
+        }
+        this.Cat = scene.Find("cat");
+        this.Head = scene.Find("face");
+        this.Cat.Add(this.Head);
+        for (var k=0; k<4; k+=1) { this.Cat.Add(scene.Find("paw"+text.FormatInt(k))); }
+        this.Sail = scene.Find("line2");
+    }
+
+    def Seek(t: number) {
+        this.Time = math.Clamp(t,0,59.999);
+        this.Shot = 0;
+        while (this.Time>=Cuts[this.Shot+1]) { this.Shot+=1; }
+    }
+
+    def Command(key: string) {
+        if (key=="H") { this.Visible = !this.Visible; }
+        if (key=="F") { this.Free = !this.Free; }
+        if (key=="Space") { this.Playing = !this.Playing; }
+        if (key=="Left" || key=="Right" || key=="Home") {
+            this.Free = false;
+            var shot = 0;
+            if (key=="Left") { shot = (this.Shot+Titles.Length-1)%Titles.Length; }
+            if (key=="Right") { shot = (this.Shot+1)%Titles.Length; }
+            this.Seek(Cuts[shot]);
+        }
+    }
+
+    def Lens(p: math.Vec3,q: math.Vec3,fov: number) {
+        this.Camera.Position = p;
+        this.Camera.Target = q;
+        this.Camera.Fov = fov;
+        this.Camera.Near = math.Clamp(p.Sub(q).Length()*0.012,0.012,0.42);
+    }
+
+    def Shoot(t: number) {
+        var k = this.Shot;
+        var u = Ease(Cuts[k],Cuts[k+1],t);
+        if (k==0) { this.Lens(Mix(V(33,27,30),V(24,18,23),u),V(0,-0.62,0),30); }
+        if (k==1) { this.Lens(Mix(V(9,3.8,-5.9),V(5.68,2.92,-5.72),u),V(-0.19,1.32,0.68),42); }
+        if (k==2) { this.Lens(Mix(V(1.87,2.51,7.74),V(0.28,1.98,6.43),u),V(-0.56,1.74+0.36*Ease(12,14,t),5.47),35); }
+        if (k==3) { this.Lens(Mix(V(3.14,2.35,10.6),V(1.47,1.91,10.3),u),V(0.43,1.47,6.75),37); }
+        if (k==4) { this.Lens(Mix(V(11.1,1.79,10.23),V(9.27,1.36,8.96),u),V(8.52,1.29,7.85),31); }
+        if (k==5) { this.Lens(Mix(V(-2.36,2.47,12.62),V(-4.74,3.48,13.51),u),V(-7.35,3.16,7.55),42); }
+        if (k==6) {
+            var boat = this.Boats[1];
+            this.Lens(boat.LocalToWorld(V(-0.12,1.32,-1.85+1.27*u)),boat.LocalToWorld(V(0,1.094,0.364)),58);
+        }
+        if (k==7) { this.Lens(Mix(V(-3.98,2.02,2.98),V(-5.99,1.875,2.41),u),V(-8.74,2.014,2.25),57); }
+        if (k==8) { this.Lens(Mix(V(-4.46,2.07,-1.32),V(-5.65,2.05,-2.35),u),V(-8.48,2.075,-1.98),51); }
+        if (k==9) { this.Lens(Mix(V(14,1.36,2.32),V(11.67,-0.74,0.56),u),V(8.54,-0.93,-0.88),36); }
+        if (k==10) { this.Lens(Mix(V(6.36,2.17,-1.82),V(4.2,3.19,-0.49),u),V(0.62,2.96,-7.46),50); }
+        if (k==11) {
+            var b = this.Boats[2].Position;
+            this.Lens(Mix(V(10.1,4.42,7.29),V(13.82,11.53,1.34),u),b.Add(V(0,0.89,0.67)),42);
+        }
+        if (k==12) { this.Lens(Mix(V(21,16,23),V(33,27,30),u),V(0,-0.62,0),30); }
+    }
+
+    def Route(t: number) {
+        // Cross the harbor entrance, circle in the open basin and back into the berth.
+        var a = Ease(45,50,t);
+        var angle = math.Tau*Ease(49,56.8,t);
+        var approach = Ease(56,60,t);
+        var travel = a-approach;
+        var x = 3.26+1.93*(1-math.Cos(angle));
+        var z = 1.94-6.25*travel-2.63*math.Sin(angle);
+        return V(x,math.Pi-angle,z);
+    }
+
+    def Fleet(t: number) {
+        var path = this.Route(t);
+        var trail = Ease(45,46,t)-Ease(56,57,t);
+        var a = this.Route(t-0.85);
+        var b = this.Route(t-1.55);
+        var c = this.Route(t-2.34);
+        this.Sail.Visible = t<=45.14 || t>=59.82;
+        this.Water.SetVec4("u_trail",path.X,path.Z,math.Sin(path.Y)*trail,math.Cos(path.Y)*trail);
+        this.Water.SetVec4("u_trackA",a.X-2.35*math.Sin(a.Y),a.Z-2.35*math.Cos(a.Y),b.X-2.35*math.Sin(b.Y),b.Z-2.35*math.Cos(b.Y));
+        this.Water.SetVec4("u_trackB",c.X-2.35*math.Sin(c.Y),c.Z-2.35*math.Cos(c.Y));
+        for (var j=0; j<3; j+=1) {
+            var p = V(-2.53,0,1.574);
+            var yaw = math.Pi+0.092;
+            if (j==1) { p = V(0,0,0); yaw = math.Pi; }
+            if (j==2) { p = V(path.X,0,path.Z); yaw = path.Y; }
+            var s = (1.73+j*0.174)*t+1.96*j;
+            var wake = Pulse(t-48+1.34*j)+Pulse(t-58+j);
+            var boat = this.Boats[j];
+            boat.Position = p.Add(V(0.045*math.Sin(0.6*s),math.Sin(s)*(0.036+0.059*wake),0.043*math.Cos(s)));
+            boat.Rotation = V(0.016*math.Sin(s*0.95),yaw+0.013*math.Sin(s),(0.031+0.067*wake)*math.Cos(s));
+        }
+        var far = this.Scene.Find("far");
+        var q = Ease(9,32,t);
+        far.Position = V(3.56+q*5.42,0.031*math.Sin(t*1.5),-9.526);
+        far.Rotation = V(0,1.57,0.038*math.Cos(t));
+        far.Scale = V(0.59,0.59,0.59);
+        far.Visible = t>9 && t<32;
+        var stations: Array<number> = [-3.12,-1.48,1.394,5.22,9.01];
+        for (var i=0; i<5; i+=1) {
+            var f = this.Floats[i];
+            var phase = 2.4*t+i*2.74;
+            var amp = 0.051+0.164*Pulse(t-48-i*0.51)+0.126*Pulse(t-57+i*0.57);
+            f.Position = V(stations[i],0.055+amp*math.Cos(phase),-3.26+0.33*math.Sin(i*6.91));
+            f.Rotation = V(0,0.53,amp*2.71*math.Sin(phase));
+        }
+    }
+
+    def Wildlife(t: number,clock: number) {
+        var eye = this.Camera.Position;
+        var perch = V(-0.56,1.666,5.47);
+        if (eye.Sub(perch).Length()<2.25 && clock-this.startled>6) { this.startled = clock; }
+        for (var j=0; j<6; j+=1) {
+            var bird = this.Birds[j];
+            var angle = clock*(0.28+0.031*j)+j*2;
+            var p = V(5.73*math.Sin(angle),4.67+math.Sin(1.84*angle+j),-1.24+4.56*math.Cos(angle));
+            var yaw = angle+1.571;
+            var lift = 1;
+            if (j==0) {
+                var start = 11.91;
+                if (this.Free) { start = this.startled-this.Cycle*60; }
+                lift = 1-Ease(4,9,t)+Ease(start,start+3.47,t);
+                if (this.Free && clock-this.startled>5.2) { lift = 1-Ease(5.2,9.2,clock-this.startled); }
+                lift = math.Clamp(lift,0,1);
+                p = Mix(perch,p,lift);
+                p = p.Add(V(0,0.65*math.Sin(math.Pi*lift),0));
+                yaw = Span(1.18,yaw,lift);
+            }
+            if (j==1 || j==2) {
+                var rest = this.Boats[1].LocalToWorld(V(0.63,1.822,-1.86));
+                if (j==2) { rest = V(6.36,0.127+0.047*math.Sin(t*2),-2.14); }
+                lift = 1-Ease(2+4*j,7+4*j,t)+Ease(21+4*j,25+4*j,t);
+                if (eye.Sub(rest).Length()<2.33) { lift = math.Max(lift,Ease(2.33,0.91,eye.Sub(rest).Length())); }
+                p = Mix(rest,p,lift);
+            }
+            if (j==3) { p = p.Sub(V(0,3.85*Pulse((t-7.21)*0.75),0)); }
+            bird.Position = p;
+            bird.Rotation = V(0,yaw,0.22*lift*math.Cos(angle));
+            var flap = math.Sin(14*clock+j)*(0.37+0.31*math.Cos(3*t+j));
+            var open = Ease(0,0.041,lift);
+            for (var k=0; k<2; k+=1) {
+                var wing = bird.Child(1+k);
+                wing.Position = V((2*k-1)*0.056,0,0);
+                wing.Rotation = V(0,(2*k-1)*(1-open)*1.576,(2*k-1)*flap*open);
+                wing.Scale = V(0.38+open*0.62,1,0.41+open*0.59);
+            }
+        }
+        // A different walk each loop, with a short dash back under the dinghy.
+        var walk = Ease(22,31,t)-Ease(33,36,t);
+        var pace = Ease(22,22.3,t)-Ease(30.7,31,t)+Ease(33,33.25,t)-Ease(35.8,36,t);
+        var wobble = math.Sin(this.Cycle*2.37+1.33);
+        var outside = Ease(21.86,23.96,t)-Ease(35,36,t);
+        var cat = this.Cat;
+        cat.Position = V(8.514+0.42*outside-(4.76+wobble)*Ease(0.24,1,walk),1.016+0.023*pace*math.Abs(math.Cos(t*9)),7.846+1.266*Ease(0,0.29,walk)+0.354*math.Sin(walk*5+wobble)*outside);
+        cat.Rotation = V(0,0.738-2.34*Ease(0.03,0.33,walk)+math.Pi*(Ease(31,33,t)-Ease(35.4,36,t)),0);
+        cat.Scale = V(1,0.79+0.21*outside,1);
+        var toward = eye.Sub(cat.Position);
+        var attention = Ease(3.37,1.72,toward.Length());
+        this.Head.Position = V(0,0.253+0.132*attention,0.261);
+        this.Head.Rotation = V(-0.217*attention,attention*math.Clamp(math.Atan2(toward.X,toward.Z)-cat.Rotation.Y,-1.15,1.15),0.15*attention);
+        for (var i=0; i<4; i+=1) {
+            var foot = cat.Child(2+i);
+            var stride = math.Sin(12*t+3.14159*(i%2+math.Floor(i/2)))*pace;
+            foot.Position = V((i%2-0.5)*0.16,0.181+0.056*math.Max(stride,0),(math.Floor(i/2)-0.5)*0.34+0.067*stride);
+        }
+        if (eye.Sub(V(9,-0.9,-0.76)).Length()<3.54 && clock-this.scattered>6) { this.scattered = clock; }
+        var scatter = clock-this.scattered;
+        if (!this.Free) { scatter = t-42.46; }
+        var panic = Ease(0,0.525,scatter)-Ease(0.6,2.45,scatter);
+        for (var s=0; s<3; s+=1) {
+            var a = s*1.41+clock*0.83;
+            var fish = this.Schools[s];
+            fish.Position = V(8.52+0.51*math.Sin(a)-0.43*s-s*panic,-0.864+0.21*math.Cos(2*a),-1.86+s+1.17*math.Cos(a)+(s-1)*panic*1.69);
+            fish.Rotation = V(0,a+1.57+0.113*math.Sin(15*t),0);
+        }
+    }
+
+    def Frame() {
+        var t = this.Time;
+        var clock = t+this.Cycle*60;
+        this.Fleet(t);
+        if (!this.Free) { this.Shoot(t); }
+        else { this.Camera.Near = math.Clamp(this.Camera.Position.Sub(this.Camera.Target).Length()*0.009,0.01,0.36); }
+        this.Wildlife(t,clock);
+        var clear = Ease(18,23,t)-Ease(33,37,t);
+        var rainbow = Ease(52,55,t)-Ease(58,60,t);
+        var rain = 0.72+0.132*math.Sin(t*0.62832)-0.394*clear-0.376*rainbow;
+        var flash = Pulse((t-47)*1.16);
+        this.Paint.SetVec4("u_weather",clock,rain,rainbow,flash);
+        this.Glass.SetVec4("u_weather",clock,rain,rainbow,flash);
+        var cabin = this.Boats[2];
+        this.Glass.SetVec4("u_cabin",cabin.Position.X,cabin.Position.Z,math.Sin(cabin.Rotation.Y),math.Cos(cabin.Rotation.Y));
+        this.Water.SetVec4("u_weather",clock,rain,rainbow,flash);
+    }
+}

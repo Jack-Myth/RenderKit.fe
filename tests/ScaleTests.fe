@@ -192,12 +192,38 @@ def CheckAssets(app: rk.Application, rt: render.RenderTarget) {
     }
 }
 
+def CheckTemplates(d: render.Device) {
+    var cache = rk.GltfCache(d);
+    var a = cache.Load("tests/Rig.gltf");
+    var b = cache.Load("./tests/../tests/Rig.gltf");
+    var first = a.Child(0).Child(0) as rk.Mesh;
+    var second = b.Child(0).Child(0) as rk.Mesh;
+    Check(cache.Count()==1 && first.Geometry==second.Geometry && first.Surface!=second.Surface,"normalized template cache");
+    Check(cache.Evict("tests/Rig.gltf") && !cache.Evict("tests/Rig.gltf"),"evict exactly once");
+    a.Dispose();
+    Check(!second.Surface.Map.IsDisposed(),"eviction keeps live instances");
+    var c = cache.Load("tests/Rig.gltf");
+    var third = c.Child(0).Child(0) as rk.Mesh;
+    Check(third.Geometry!=second.Geometry,"reload after eviction");
+    b.Dispose();
+    Check(second.Surface.Map.IsDisposed(),"evicted texture freed by last instance");
+    c.Dispose();
+    Check(!third.Surface.Map.IsDisposed(),"resident template");
+    cache.Clear();
+    cache.Clear();
+    Check(third.Surface.Map.IsDisposed() && cache.Count()==0,"cache clear");
+    var failed = false;
+    try { cache.Load("tests/missing.gltf"); } catch (e) { failed = true; }
+    Check(failed && cache.Count()==0,"failed load not cached");
+}
+
 def main() {
     var backend = "d3d11";
     if (os.Args().Length>0) { backend = os.Args()[0]; }
-    var app = rk.Application(320,240,"RenderKit scale",backend,"src/shaders",true);
+    var app = rk.Application(320,240,"RenderKit scale",backend,true);
     try {
         var rt = render.RenderTarget.Create(app.Device,256,256);
+        CheckTemplates(app.Device);
         CheckCache(app,rt);
         CheckLOD(app,rt);
         CheckInstances(app,rt);

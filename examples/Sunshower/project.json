@@ -1,0 +1,11 @@
+{
+  "name": "Sunshower",
+  "entry": "Main.fe",
+  "outputDir": "../../dist",
+  "gui": true,
+  "icon": "Sunshower.ico",
+  "assets": [
+    "../../src/shaders>rk/shaders",
+    "assets"
+  ]
+}

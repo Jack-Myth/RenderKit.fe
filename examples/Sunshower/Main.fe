@@ -1,0 +1,66 @@
+import port from "./Port";
+import panel from "./Deck";
+import movie from "./Film";
+import rk from "../../src/RenderKit";
+import render;
+import os;
+import text;
+import type;
+
+def Capture(app: rk.Application, f: movie.Film, deck: panel.Deck, args: Array<string>) {
+    var target = render.RenderTarget.Create(app.Device,1600,1000);
+    try {
+        var sequence = args[0]=="sequence";
+        var count = args.Length-3;
+        var first = 0;
+        if (sequence) {
+            count = 60*24;
+            if (args.Length==5) {
+                first = type.Number.Parse(args[3]);
+                count = type.Number.Parse(args[4]);
+                if (first<0 || count<=0 || first+count>1440 || first%1!=0 || count%1!=0) {
+                    throw Error("invalid frame range");
+                }
+            }
+        }
+        for (var i=0; i<count; i+=1) {
+            var name = "";
+            if (sequence) {
+                f.Seek((first+i)/24);
+                name = text.FormatInt(10000+first+i);
+            } else {
+                name = args[i+3];
+                f.Seek(type.Number.Parse(name));
+            }
+            f.Frame();
+            if (args[0]=="controls") {
+                f.Visible = true;
+                deck.Render(target);
+            } else {
+                app.Device.BeginFrame();
+                try { app.Graphics.Render(f.Scene,f.Camera,target); }
+                finally { app.Device.EndFrame(); }
+            }
+            var path = args[1]+name+".png";
+            if (args[0]=="preview") { target.ReadImage().SavePng(path); }
+            else { target.ReadImage().SampleRect(0,0,1600,1000,960,600).SavePng(path); }
+        }
+    } finally { target.Dispose(); }
+}
+
+def main() {
+    var args = os.Args();
+    var capture = args.Length>=2 && (args[0]=="capture" || args[0]=="preview" || args[0]=="controls" || args[0]=="sequence");
+    var backend = "d3d11";
+    if (!capture && args.Length>0) { backend = args[0]; }
+    if (capture && args.Length>=3) { backend = args[2]; }
+    var app = rk.Application(1440,900,"晴浦港  /  Sunshower     H   Controls     F   Orbit",backend,capture);
+    try {
+        var f = port.Create(app.Assets);
+        var deck = panel.Deck(app,f);
+        try {
+            if (capture) { Capture(app,f,deck,args); return; }
+            while (deck.Poll()) { deck.Render(); }
+        } finally { deck.Dispose(); }
+    } finally { app.Close(); }
+}

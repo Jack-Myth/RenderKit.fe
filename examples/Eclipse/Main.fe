@@ -1,0 +1,141 @@
+import math;
+import render;
+import rk from "../../src/RenderKit";
+import os;
+
+def Rand(index: number) {
+    var value = math.Sin(index*123.456+2.3)*17619;
+    return value-math.Floor(value);
+}
+
+def Orbit(r: number, phase: number, tilt: number, angle: number) {
+    var x = r*math.Cos(phase);
+    var y = r*math.Sin(phase)*math.Sin(tilt);
+    return math.Vec3.Create(x*math.Cos(angle)-y*math.Sin(angle),
+        x*math.Sin(angle)+y*math.Cos(angle),r*math.Sin(phase)*math.Cos(tilt));
+}
+
+class OrbitTrail {
+    var Color: math.Vec3;
+    var Radius: number;
+    var Tilt: number;
+    var Angle: number;
+    var Start: number;
+    var Speed: number;
+
+    def OrbitTrail(lines: rk.Primitives, color: math.Vec3, radius: number, tilt: number, angle: number, phase: number) {
+        this.Color = color;
+        this.Radius = radius;
+        this.Tilt = tilt;
+        this.Angle = angle;
+        this.Start = phase;
+        this.Speed = math.Sqrt(9/(radius*radius*radius));
+        for (var i=0; i<240; i+=1) {
+            var a = Orbit(radius,math.Tau*i/240,tilt,angle);
+            var b = Orbit(radius,math.Tau*(i+1)/240,tilt,angle);
+            lines.Line(a,b,color,0.29);
+        }
+    }
+
+    def Position(t: number) { return Orbit(this.Radius,this.Start+t*this.Speed,this.Tilt,this.Angle); }
+
+    def Fire(particles: rk.Primitives, t: number, id: number) {
+        var at = this.Position(t);
+        var v = math.Vec3.Create(Rand(id)-0.5,Rand(id+400)-0.5,Rand(id+800)-0.5);
+        particles.Emit(at,v.Scale(0.32),1.5,0.025+Rand(id+1200)*0.081,this.Color,0.94);
+    }
+
+    def Head(sprites: rk.Primitives, t: number) {
+        var p = this.Position(t);
+        sprites.Sprite(p,0.81,this.Color.Scale(1.25),0.26);
+        sprites.Sprite(p,0.32,this.Color.Scale(5));
+        sprites.Sprite(p,0.12,math.Vec3.One().Scale(9));
+    }
+}
+
+def main() {
+    var args = os.Args();
+    var capture = args.Length>0 && args[0]=="capture";
+    if (capture && args.Length<2) { throw Error("capture requires an output path"); }
+    var backend = "d3d11";
+    if (capture && args.Length>2) { backend = args[2]; }
+    var app = rk.Application(1280,720,"RenderKit   /   Eclipse     P  Pause     L  Lines     S  Stars     T  Trails",backend,capture);
+    try {
+        var scene = rk.Scene();
+        var camera = rk.OrthographicCamera(6,0.1,50);
+        camera.Position = math.Vec3.Create(0,0,12);
+        var sky = app.Assets.LoadFragment("shaders/Corona.hlsl");
+        var plane = rk.Mesh(rk.PlaneGeometry(40,40),sky);
+        plane.Position = math.Vec3.Create(0,0,-9);
+        scene.Add(plane);
+        var dark = rk.Material(0.027,0.03,0.073);
+        dark.Unlit = true;
+        scene.Add(rk.Mesh(rk.SphereGeometry(1.18,128,72),dark));
+        var stars = rk.Primitives("points");
+        var lines = rk.Primitives("lines");
+        var sprites = rk.Primitives("sprites");
+        var sparks = rk.Primitives("sprites");
+        var heads = rk.Primitives("sprites");
+        stars.Blend = "additive";
+        lines.Blend = "additive";
+        sprites.Blend = "additive";
+        sparks.Blend = "additive";
+        heads.Blend = "additive";
+        sprites.Soft = true;
+        sparks.Soft = true;
+        heads.Soft = true;
+        scene.Add(stars);
+        scene.Add(lines);
+        scene.Add(sprites);
+        scene.Add(sparks);
+        scene.Add(heads);
+        for (var i=0; i<1450; i+=1) {
+            var p = math.Vec3.Create(Rand(i)*12-6,Rand(i+1800)*6-3,-7);
+            var c = math.Vec3.Create(0.48+Rand(i+230)*0.6,0.8,1);
+            stars.Point(p,c,0.16+0.8*Rand(i+340));
+            if (i%13==0) {
+                sprites.Sprite(p,0.035+0.066*Rand(i+520),c,0.62);
+            }
+        }
+        var tracks: Array<OrbitTrail> = [];
+        tracks.Add(OrbitTrail(lines,math.Vec3.Create(0.03,1.52,2.4),4.52,0.21,0.34,0.64));
+        tracks.Add(OrbitTrail(lines,math.Vec3.Create(1.46,0.29,2.4),3.64,-0.31,-0.43,2.54));
+        tracks.Add(OrbitTrail(lines,math.Vec3.Create(2.1,0.62,0.12),2.77,0.58,-0.12,5.47));
+        tracks.Add(OrbitTrail(lines,math.Vec3.Create(0.08,1.8,0.95),2.18,0.27,1.02,2.68));
+        scene.Post.Add(rk.Bloom(0.83,0.85));
+        scene.Post.Add(rk.ToneMapping(1.1));
+        var t = 0;
+        var tick = -180;
+        var paused = false;
+        while (capture || app.Poll()) {
+            if (app.WasPressed("P")) { paused = !paused; }
+            if (app.WasPressed("L")) { lines.Visible = !lines.Visible; }
+            if (app.WasPressed("S")) { stars.Visible = !stars.Visible; sprites.Visible = stars.Visible; }
+            if (app.WasPressed("T")) { sparks.Visible = !sparks.Visible; }
+            if (!capture && !paused) { t += app.DeltaTime; }
+            if (!paused) { sparks.Update(app.DeltaTime); }
+            while (tick<=math.Floor(t*120)) {
+                for (var i=0; i<tracks.Length; i+=1) {
+                    tracks[i].Fire(sparks,tick/120,tick*4+i);
+                    var p = sparks.Items[sparks.Items.Length-1];
+                    p.Age = t-tick/120;
+                    p.Position = p.Position.Add(p.Velocity.Scale(p.Age));
+                }
+                tick += 1;
+            }
+            heads.Clear();
+            for (var i=0; i<tracks.Length; i+=1) { tracks[i].Head(heads,t); }
+            sky.SetVec4("u_rkClock",t);
+            if (capture) {
+                var target = render.RenderTarget.Create(app.Device,1280,720);
+                app.Device.BeginFrame();
+                try { app.Graphics.Render(scene,camera,target); }
+                finally { app.Device.EndFrame(); }
+                target.ReadImage().SavePng(args[1]);
+                target.Dispose();
+                break;
+            }
+            app.Render(scene,camera);
+        }
+    } finally { app.Close(); }
+}

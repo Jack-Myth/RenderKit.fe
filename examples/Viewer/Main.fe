@@ -1,0 +1,38 @@
+import rk from "../../src/RenderKit";
+import tools from "./Inspector";
+import widgets from "./ViewerUI";
+import render;
+import os;
+
+def main() {
+    var args = os.Args();
+    var capture = args.Length>0 && args[0]=="capture";
+    var path = "";
+    var backend = "d3d11";
+    if (capture) {
+        if (args.Length<2) { throw Error("capture requires an output path"); }
+        if (args.Length>2) { backend = args[2]; }
+        if (args.Length>3) { path = args[3]; }
+    } else if (args.Length>0) { path = args[0]; }
+    var app = rk.Application(1280,800,"RenderKit   /   Model Viewer",backend,capture);
+    try {
+        if (path=="") { path = app.Assets.Resolve("shared://models/Harbor.glb"); }
+        var inspector = tools.Inspector(app,path);
+        var panel = widgets.Panel(inspector);
+        if (capture) {
+            var target = render.RenderTarget.Create(app.Device,1280,800);
+            for (var i=4; i<args.Length; i+=1) { inspector.Command(args[i]); }
+            panel.Render(target);
+            target.ReadImage().SavePng(args[1]);
+            target.Dispose();
+        } else {
+            while (app.Poll(inspector.Controls,panel.Rect)) {
+                panel.Events();
+                inspector.Model.Mixer.Update(app.DeltaTime);
+                panel.Render();
+            }
+        }
+        panel.Dispose();
+        inspector.Model.Dispose();
+    } finally { app.Close(); }
+}

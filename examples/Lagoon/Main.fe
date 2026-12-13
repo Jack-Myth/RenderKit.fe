@@ -1,0 +1,156 @@
+import rk from "../../src/RenderKit";
+import math;
+import render;
+import os;
+
+def Place(scene: rk.Scene, mesh: rk.Mesh, x: number,y: number,z: number) {
+    mesh.Position = math.Vec3.Create(x,y,z);
+    scene.Add(mesh);
+    return mesh;
+}
+
+def Ridges(scene: rk.Scene) {
+    for (var j=0; j<4; j+=1) {
+        var heights: Array<number> = [];
+        for (var k=0; k<=12; k+=1) {
+            for (var i=0; i<=240; i+=1) {
+                var x = (i-120)*0.5;
+                var t = x*0.29+j*5.42+k*0.13;
+                var h = 2+0.8*math.Sin(t)+0.42*math.Sin(t*2.9)+0.18*math.Sin(t*7.1)+0.11*math.Sin(t*18.5);
+                h *= (0.7+0.48*j)*math.Min(1,math.Abs(x)/(11+j*3));
+                heights.Add(h*math.Sin(k*math.Pi/12)-0.25);
+            }
+        }
+        var hill = rk.HeightFieldGeometry(120,11,241,13,heights);
+        Place(scene,rk.Mesh(hill,rk.StandardMaterial(0.19,0.23,0.31,0,0.9)),0,0,-10-j*10);
+    }
+}
+
+def Shrine(scene: rk.Scene) {
+    var basalt = rk.StandardMaterial(0.08,0.13,0.18,0.22,0.36);
+    var brass = rk.StandardMaterial(0.98,0.56,0.19,0.92,0.27);
+    brass.Anisotropy = 0.82;
+    brass.Clearcoat = 0.6;
+    var neon = rk.StandardMaterial(1,0.63,0.26);
+    neon.Emission = 6;
+    var hoop = rk.TorusGeometry(2.6,0.14,192,32);
+    var wire = rk.TorusGeometry(2.4,0.018,192,12);
+    for (var j=0; j<3; j+=1) {
+        var ring = Place(scene,rk.Mesh(hoop,brass),0,2.51,-j*0.26);
+        ring.Rotation = math.Vec3.Create(math.Pi/2,0,0);
+    }
+    Place(scene,rk.Mesh(wire,neon),0,2.51,0.05).Rotation = math.Vec3.Create(math.Pi/2,0,0);
+    var opal = rk.StandardMaterial(0.12,0.29,0.42,0.85,0.17);
+    opal.Iridescence = 0.93;
+    opal.Clearcoat = 1;
+    var orb = Place(scene,rk.Mesh(rk.SphereGeometry(0.88,120,72),opal),0,2.5,0.36);
+    var column = rk.BoxGeometry(0.39,1,0.42);
+    var crown = rk.BoxGeometry(0.4,0.055,0.43);
+    for (var i=0; i<26; i+=1) {
+        for (var sign=-1; sign<=1; sign+=2) {
+            var x = sign*(2.98+i*0.39);
+            var z = 0.35-i*0.38;
+            var h = 0.45+3.1*math.Pow(0.5+0.5*math.Sin(i*0.28-0.92),1.4)+0.3*math.Sin(i*2.2);
+            var pillar = Place(scene,rk.Mesh(column,basalt),x,h/2-0.05,z);
+            pillar.Scale = math.Vec3.Create(1,h+0.1,1);
+            pillar.Rotation = math.Vec3.Create(0,sign*0.32,0);
+            Place(scene,rk.Mesh(crown,brass),x,h,z).Rotation = pillar.Rotation;
+            if (i%3==0) { Place(scene,rk.Mesh(crown,neon),x,h-0.14,z+0.006).Rotation = pillar.Rotation; }
+        }
+    }
+    var pad = rk.CylinderGeometry(1.5,0.34,96);
+    Place(scene,rk.Mesh(pad,basalt),0,0,0.36);
+    var tile = rk.BoxGeometry(1.41,0.17,0.62);
+    for (var i=0; i<9; i+=1) {
+        var step = Place(scene,rk.Mesh(tile,basalt),0,0.018,2.25+i*0.94);
+        step.Rotation = math.Vec3.Create(0,0.04*math.Sin(i*2),0);
+    }
+    return orb;
+}
+
+def main() {
+    var args = os.Args();
+    var capture = args.Length>1 && args[0]=="capture";
+    var backend = "d3d11";
+    if (capture && args.Length>2) { backend = args[2]; }
+    var app = rk.Application(1280,720,"Lagoon   /   T   Day cycle     W   Waves     F   Fog     P   Post",backend,capture);
+    try {
+        var scene = rk.Scene();
+        scene.Environment = app.Assets.LoadHdr("shared://environments/Studio.hdr");
+        scene.EnvironmentIntensity = 0.62;
+        scene.EnvironmentRotation = 0.22;
+        var sky = rk.Atmosphere();
+        sky.SunRadius = 0.032;
+        sky.Turbidity = 2.1;
+        sky.Intensity = 0.37;
+        sky.Mie = 0.0025;
+        scene.Sky = sky;
+        var fog = rk.Fog();
+        fog.Mode = "height";
+        fog.Density = 0.012;
+        fog.Height = 0;
+        fog.Falloff = 0.43;
+        fog.Color = math.Vec3.Create(0.19,0.33,0.52);
+        fog.Scattering = 0.018;
+        scene.Fog = fog;
+        var sun = rk.DirectionalLight();
+        scene.Add(sun);
+        var hemi = rk.HemisphereLight();
+        hemi.Color = math.Vec3.Create(0.29,0.42,0.68);
+        hemi.Intensity = 0.44;
+        scene.Add(hemi);
+        var light = rk.RectAreaLight();
+        light.Width = 4;
+        light.Height = 2;
+        light.Position = math.Vec3.Create(-1.2,4,3);
+        light.Direction = math.Vec3.Create(0.3,-0.5,-1);
+        light.Intensity = 1.65;
+        light.Color = math.Vec3.Create(1,0.63,0.37);
+        scene.Add(light);
+        var water = rk.WaterMaterial();
+        water.WaveStrength = 0.076;
+        var lake = rk.Mesh(rk.PlaneGeometry(160,160),water);
+        lake.Rotation = math.Vec3.Create(-math.Pi/2,0,0);
+        scene.Add(lake);
+        Ridges(scene);
+        var orb = Shrine(scene);
+        scene.Post.Add(rk.Bloom(0.36,1.15));
+        scene.Post.Add(rk.AutoExposure(0.19,0.43,1.18));
+        scene.Post.Add(rk.ToneMapping());
+        scene.Post.Add(rk.FXAA());
+        var camera = rk.PerspectiveCamera(36);
+        camera.Position = math.Vec3.Create(0,1.26,12.7);
+        camera.Target = math.Vec3.Create(0,1.92,0);
+        var controls = rk.OrbitControls(camera);
+        var t = 0;
+        var hour = 6.91;
+        var cycle = false;
+        while (capture || app.Poll(controls)) {
+            if (app.WasPressed("P")) { scene.Post.Enabled = !scene.Post.Enabled; }
+            if (app.WasPressed("F")) {
+                if (scene.Fog==null) { scene.Fog = fog; } else { scene.Fog = null; }
+            }
+            if (app.WasPressed("T")) { cycle = !cycle; }
+            if (app.WasPressed("W")) { water.WaveStrength = 0.076-water.WaveStrength; }
+            t += app.DeltaTime;
+            if (cycle) { hour += app.DeltaTime*0.52; }
+            water.Time = t;
+            orb.Position = math.Vec3.Create(0,2.51+0.15*math.Sin(t),0.36);
+            sky.SetTime(hour,sun);
+            var d = sky.SunDirection;
+            sky.SunDirection = math.Vec3.Create(d.Z*2.33,d.Y,-d.X).Normalize();
+            sun.Direction = sky.SunDirection.Scale(-1);
+            sun.Intensity *= 0.38;
+            if (capture) {
+                var target = render.RenderTarget.Create(app.Device,1920,1080);
+                app.Device.BeginFrame();
+                try { app.Graphics.Render(scene,camera,target); }
+                finally { app.Device.EndFrame(); }
+                target.ReadImage().SampleRect(0,0,1920,1080,1280,720).SavePng(args[1]);
+                target.Dispose();
+                break;
+            }
+            app.Render(scene,camera);
+        }
+    } finally { app.Close(); }
+}

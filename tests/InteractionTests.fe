@@ -75,7 +75,7 @@ def Reload(app: rk.Application) {
     var green = head+"return float4(0,1,0,1); }";
     stdio.IO.WriteAllText(path,red);
     var mat = rk.WatchFragment(app.Device,path);
-    mat.ReloadInterval = 0;
+    mat.Program.ReloadInterval = 0;
     var scene = rk.Scene();
     var batch = rk.InstancedMesh(rk.PlaneGeometry(),mat,1);
     scene.Add(batch);
@@ -83,24 +83,90 @@ def Reload(app: rk.Application) {
     Draw(app,scene,t,0);
     stdio.IO.WriteAllText(path,head+"return brokenColor; }");
     Draw(app,scene,t,0);
-    Check(mat.LastError.Contains(path) && mat.LastError.Contains("(2,") && mat.LastError.Contains("brokenColor"),"file and line");
-    Check(mat.Revision==1,"failed compile retains pipeline");
+    Check(mat.Program.LastError.Contains(path) && mat.Program.LastError.Contains("(2,") && mat.Program.LastError.Contains("brokenColor"),"file and line");
+    Check(mat.Program.Revision==1,"failed compile retains pipeline");
     stdio.IO.WriteAllText(path,"#ifdef RK_INSTANCE\n#error invalid_instance\n#endif\n"+green);
     Draw(app,scene,t,0);
-    Check(mat.Revision==1 && mat.LastError.Contains("invalid_instance"),"all active variants roll back");
+    Check(mat.Program.Revision==1 && mat.Program.LastError.Contains("invalid_instance"),"all active variants roll back");
     stdio.IO.WriteAllText(path,green);
     Draw(app,scene,t,1);
-    Check(mat.Revision==2 && mat.LastError=="" && !mat.Refresh(),"reload without duplicates");
+    Check(mat.Program.Revision==2 && mat.Program.LastError=="" && !mat.Program.Refresh(),"reload without duplicates");
     t.Dispose();
     stdio.IO.RemoveFile(path);
+}
+
+def Multiple() {
+    var root = rk.Group();
+    var camera = rk.OrthographicCamera(4);
+    var ray = rk.ScreenRay(camera,55,50,rk.Viewport(100,100));
+    var caster = rk.Raycaster();
+    var mesh = rk.Mesh(rk.BoxGeometry(),rk.Material());
+    root.Add(mesh);
+    var hits = caster.CastAll(root,ray);
+    Check(hits.Length==2 && Near(hits[0].Distance,4.5) && Near(hits[1].Distance,5.5),"front and back hits");
+    var white = math.Vec3.One();
+    var points = rk.Primitives("points");
+    points.Point(math.Vec3.Create(0.23,0,3),white);
+    root.Add(points);
+    Check(caster.Cast(root,ray).Object==mesh,"opt in primitive picking");
+    points.Pickable = true;
+    var line = rk.Primitives("lines");
+    line.Pickable = true;
+    line.Line(math.Vec3.Create(-2,0,2),math.Vec3.Create(2,0,2),white);
+    root.Add(line);
+    var sprites = rk.Primitives("sprites");
+    sprites.Pickable = true;
+    sprites.Scale = math.Vec3.Create(2,1,1);
+    sprites.Sprite(math.Vec3.Create(0,0,1),1,white);
+    sprites.Items[0].Rotation = math.Pi/2;
+    root.Add(sprites);
+    hits = caster.CastAll(root,ray);
+    Check(hits.Length==5 && hits[0].Object==points && hits[1].Object==line && hits[2].Object==sprites,"mixed depth order");
+    Check(hits[2].PrimitiveIndex==0 && Near(hits[2].UV.X,0.5) && Near(hits[2].UV.Y,0.7),"rotated sprite UV");
+    caster.PointThreshold = 0.01;
+    Check(caster.Cast(root,ray).Object==line && caster.CastAll(root,null).Length==0,"primitive tolerance and no ray");
+}
+
+def Includes(app: rk.Application) {
+    var root = ".work/includes-"+app.Device.GetBackend();
+    var assets = rk.AssetManager(app.Device,root);
+    stdio.IO.CreateDirectories(root+"/sub");
+    var nested = assets.Resolve("sub/color.hlsl");
+    var middle = assets.Resolve("sub/common.hlsl");
+    var file = assets.Resolve("main.hlsl");
+    var escaped = false;
+    try { assets.Resolve("../outside"); }
+    catch (err) { escaped = err.message.Contains("Invalid asset path"); }
+    Check(escaped,"asset path containment");
+    Check(stdio.IO.Exists(assets.Resolve("shared://models/Harbor.glb")),"shared model path");
+    stdio.IO.WriteAllText(file,"// #include \"ignore.hlsl\"\n#include \"sub/common.hlsl\"\nfloat4 main(float4 p:SV_POSITION):SV_TARGET { return color(); }\n");
+    stdio.IO.WriteAllText(middle,"#include \"color.hlsl\" // local");
+    var head = "float4 color() {\n";
+    var green = head+"return float4(0,1,0,1); }";
+    stdio.IO.WriteAllText(nested,green);
+    var a = assets.LoadFragment("main.hlsl");
+    var b = assets.LoadShaderMaterial("rk://shaders/Mesh.hlsl","./main.hlsl");
+    Check(a!=b && a.Program==b.Program,"cache shares programs only");
+    stdio.IO.WriteAllText(nested,head+"return unknownColor; }");
+    Check(!a.Program.Refresh() && b.Program.LastError.Contains("color.hlsl(2,") && b.Program.Revision==1,"nested line mapping");
+    stdio.IO.WriteAllText(nested,"#include \"../main.hlsl\"");
+    Check(!b.Program.Refresh() && a.Program.LastError.Contains("Circular HLSL include"),"include cycle");
+    stdio.IO.RemoveFile(nested);
+    Check(!a.Program.Refresh() && a.Program.LastError!="","missing dependency");
+    stdio.IO.WriteAllText(nested,head+"return float4(1,0,0,1); }");
+    Check(a.Program.Refresh() && b.Program.Revision==2 && b.Program.LastError=="" && !b.Program.Refresh(),"include recovery");
+    stdio.IO.RemoveFile(file);
+    stdio.IO.RemoveFile(middle);
+    stdio.IO.RemoveFile(nested);
 }
 
 def main() {
     var backend = "d3d11";
     if (os.Args().Length>0) { backend = os.Args()[0]; }
     Picking();
-    var app = rk.Application(160,120,"Interaction",backend,"src/shaders",true);
-    try { Reload(app); }
+    Multiple();
+    var app = rk.Application(160,120,"Interaction",backend,true);
+    try { Reload(app); Includes(app); }
     finally { app.Close(); }
     stdio.Console.PrintLine("Interaction tests passed ("+backend+")");
 }

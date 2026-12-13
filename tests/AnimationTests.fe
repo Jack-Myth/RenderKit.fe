@@ -65,7 +65,7 @@ def CheckInvalid(d: render.Device) {
 }
 
 def CheckHarbor(app: rk.Application) {
-    var model = rk.LoadGltf(app.Device,"examples/Harbor.glb");
+    var model = rk.LoadGltf(app.Device,"examples/shared/models/Harbor.glb");
     Check(model.Animations.Length == 1 && model.Animations[0].Duration == 4,"GLB motion");
     model.Mixer.Play(model.Animations[0]);
     var scene = rk.Scene();
@@ -178,11 +178,108 @@ def CheckMixer() {
     Check(n.Position.X == 0 && n.Scale.Y == 1,"mixer reset");
 }
 
+def CheckLayers() {
+    var body = rk.Group();
+    var arm = rk.Group();
+    var hand = rk.Group();
+    hand.Name = "Hand";
+    body.Add(arm);
+    arm.Add(hand);
+    hand.Position = math.Vec3.UnitY();
+    hand.Weights.Add(0.2);
+    var walk = rk.AnimationClip("walk");
+    walk.Add(body,"translation",[0,2],[0,0,0, 2,0,0]);
+    walk.Add(hand,"translation",[0,1],[0,1,0, 0,3,0]);
+    walk.Add(hand,"scale",[0],[2,2,2]);
+    walk.Add(hand,"weights",[0],[0.4]);
+    var wave = rk.AnimationClip("wave");
+    wave.Add(body,"translation",[0,2],[0,0,0, 99,0,0]);
+    wave.Add(hand,"rotation",[0],[0,0,1,0]);
+    wave.Add(hand,"translation",[0],[0,3,0]);
+    wave.Add(hand,"scale",[0],[3,1,1]);
+    wave.Add(hand,"weights",[0],[0.8]);
+    var lower = rk.SubtreeClip(walk,arm,true);
+    var upper = rk.SubtreeClip(wave,arm);
+    Check(lower.Count()==1 && upper.Count()==4 && upper.Duration==2 && wave.Count()==5,"subtree binding");
+    var mixer = rk.AnimationMixer();
+    var index = mixer.AddLayer();
+    var top = mixer.LayerAt(index);
+    mixer.Play(lower);
+    mixer.Play(upper,true,index);
+    mixer.Update(1);
+    Check(body.Position.X==1 && hand.Position.Y==3,"independent subtrees");
+    mixer.Stop();
+    top.Additive = true;
+    top.Weight = 0.5;
+    mixer.Play(walk);
+    mixer.Play(upper,true,index);
+    mixer.Update(0.5);
+    mixer.Update(0.5);
+    Check(body.Position.X==1 && hand.Position.Y==4 && hand.Scale.X==3 &&
+        Near(hand.Weights[0],0.7) && Near(hand.Quaternion.Z,math.Sqrt(0.5)),"additive rest offsets");
+    mixer.Stop(index);
+    Check(hand.Position.Y==3 && hand.Quaternion==null,"remove overlay");
+    mixer.Stop();
+    var prop = rk.Group();
+    prop.Position = math.Vec3.Create(4,2,1);
+    arm.Scale = math.Vec3.Create(2,3,4);
+    arm.Rotation = math.Vec3.Create(0,0.3,0.6);
+    Check(body.Find("Hand")==hand && body.Find("missing")==null,"hierarchy search");
+    hand.Attach(prop);
+    var p = math.Vec3.Create(2,1,0);
+    var q = prop.LocalToWorld(p);
+    Check(q.Sub(math.Vec3.Create(6,3,1)).Length()<0.0001 && prop.WorldToLocal(q).Sub(p).Length()<0.0001,"preserve world attachment");
+    hand.Position = math.Vec3.Create(0,2,0);
+    Check(Near(prop.LocalToWorld(p).Sub(q).Length(),3),"joint follows parent");
+}
+
+def CheckEvents() {
+    var root = rk.Group();
+    var clip = rk.AnimationClip("stride");
+    clip.Add(root,"translation",[0,1],[10,0,0, 12,0,0]);
+    clip.AddMarker(0.75,"right");
+    clip.AddMarker(0.25,"left");
+    var mixer = rk.AnimationMixer();
+    var layer = mixer.LayerAt();
+    layer.Root = root;
+    mixer.Play(clip);
+    mixer.Update(2.25);
+    var events = layer.Events;
+    Check(events.Length==7 && events[0].Name=="left" && events[2].Kind=="loop" &&
+        events[6].Time==0.25 && Near(layer.RootDelta.X,4.5) && root.Position.X==0,"multi-loop dispatch and extraction");
+    mixer.Update(0.25);
+    Check(events.Length==0 && Near(layer.RootDelta.X,0.5),"no duplicate marker");
+    layer.Speed = -1;
+    mixer.Play(clip);
+    mixer.Update(2);
+    Check(events.Length==6 && events[0].Name=="right" && events[0].Direction== -1 &&
+        events[5].Kind=="loop" && Near(layer.RootDelta.X,-4),"reverse wraps");
+    mixer.Seek(0.5);
+    Check(events.Length==0 && layer.RootDelta.Length()==0,"silent seek");
+    mixer.Play(clip,false);
+    mixer.Update(5);
+    Check(!layer.Playing && events.Length==3 && events[2].Kind=="end" && layer.RootDelta.X== -2,"reverse endpoint");
+    mixer.Update(1);
+    Check(events.Length==0 && layer.RootDelta.Length()==0,"end only once");
+    var run = rk.AnimationClip("run");
+    run.Add(root,"translation",[0,1],[-50,0,0, -46,0,0]);
+    layer.Speed = 1;
+    mixer.Play(clip);
+    mixer.CrossFade(run,1);
+    mixer.Update(1.25);
+    Check(events.Length==1 && events[0].Name=="run" && Near(layer.RootDelta.X,4),"fade across disjoint root origins");
+    mixer.Paused = true;
+    mixer.Update(1);
+    Check(events.Length==0 && layer.RootDelta.Length()==0,"pause clears transient results");
+}
+
 def main() {
     var backend = "d3d11";
     if (os.Args().Length > 0) { backend = os.Args()[0]; }
-    var app = rk.Application(320,240,"Animation tests",backend,"src/shaders",true);
+    var app = rk.Application(320,240,"Animation tests",backend,true);
     try {
+        CheckLayers();
+        CheckEvents();
         CheckCustom();
         CheckMixer();
         CheckPlayback(app.Device);

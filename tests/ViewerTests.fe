@@ -1,9 +1,9 @@
 import rk from "../src/RenderKit";
-import widgets from "../examples/ViewerUI";
-import core from "../examples/vendor/FeatherWidget/fw/core";
-import controls from "../examples/vendor/FeatherWidget/fw/controls";
-import layout from "../examples/vendor/FeatherWidget/fw/layout";
-import viewer from "../examples/Inspector";
+import widgets from "../examples/Viewer/ViewerUI";
+import core from "../vendor/FeatherWidget/fw/core";
+import controls from "../vendor/FeatherWidget/fw/controls";
+import layout from "../vendor/FeatherWidget/fw/layout";
+import viewer from "../examples/Viewer/Inspector";
 import math;
 import os;
 import render;
@@ -90,7 +90,7 @@ def WidgetPanel(v: viewer.Inspector) {
 def main() {
     var backend = "d3d11";
     if (os.Args().Length>0) { backend = os.Args()[0]; }
-    var app = rk.Application(256,256,"Viewer",backend,"src/shaders",true);
+    var app = rk.Application(256,256,"Viewer",backend,true,"examples/Viewer/assets");
     try {
         var v = viewer.Inspector(app,"tests/Pair.gltf");
         var t = render.RenderTarget.Create(app.Device,128,128);

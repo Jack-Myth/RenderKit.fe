@@ -1,0 +1,79 @@
+import rk from "../src/RenderKit";
+import panel from "../examples/Sunshower/Deck";
+import movie from "../examples/Sunshower/Film";
+import port from "../examples/Sunshower/Port";
+import math;
+import os;
+import render;
+import stdio;
+
+def Check(ok: bool,label: string) {
+    if (!ok) { throw Error("Sunshower - "+label); }
+}
+
+def Exercise(app: rk.Application,f: movie.Film,deck: panel.Deck) {
+    Check(!f.Visible && !f.Free && f.Playing,"clean opening frame");
+    f.Command("H");
+    var rt = render.RenderTarget.Create(app.Device,1200,750);
+    try {
+        f.Frame();
+        deck.Render(rt);
+        var ctx = deck.Host.Context;
+        var box = deck.Bar.Bounds;
+        Check(box.Width>50 && deck.Rect.Height>0,"timeline layout");
+        deck.Bar.UpdateFromX(ctx,box.X+box.Width*0.5);
+        Check(math.Abs(f.Time-30)<0.1 && f.Shot==6,"scrub to cabin");
+        f.Command("Right");
+        Check(f.Time==31 && f.Shot==7,"next shot");
+        f.Command("Left");
+        Check(f.Time==26,"previous shot");
+        f.Command("Space");
+        Check(!f.Playing,"pause");
+        f.Command("Home");
+        f.Command("Left");
+        Check(f.Shot==movie.Titles.Length-1,"wrap backwards");
+        f.Command("Right");
+        Check(f.Shot==0,"wrap forwards");
+        for (var i=0; i<movie.Titles.Length; i+=1) {
+            f.Seek((movie.Cuts[i]+movie.Cuts[i+1])*0.5);
+            f.Frame();
+            Check(f.Shot==i && f.Camera.Position.Sub(f.Camera.Target).Length()>0.1,"shot target");
+        }
+        f.Seek(52);
+        f.Frame();
+        Check(!f.Sail.Visible && f.Boats[2].Position.Z < -3,"unmoored");
+        deck.Render(rt);
+        f.Command("F");
+        f.Orbit.Zoom(2);
+        f.Orbit.Pan(20,7,600);
+        f.Orbit.Rotate(32,14);
+        var eye = f.Camera.Position;
+        f.Seek(0);
+        f.Frame();
+        Check(f.Camera.Position.Sub(eye).Length()<0.0001 && f.Sail.Visible,"orbit survives seek");
+        Check(f.Boats[2].Position.Z>1.8,"moored");
+        f.Command("F");
+        f.Frame();
+        Check(f.Camera.Position.Sub(eye).Length()>1,"return to film");
+        f.Seek(21);
+        f.Frame();
+        Check(f.Head.Position.Y>0.33,"cat looks up");
+        f.Seek(38);
+        f.Frame();
+        Check(f.Head.Position.Y<0.28,"cat rests");
+        deck.Render(rt);
+    } finally { rt.Dispose(); }
+}
+
+def main() {
+    var backend = "d3d11";
+    if (os.Args().Length>0) { backend = os.Args()[0]; }
+    var app = rk.Application(1200,750,"Sunshower tests",backend,true,"examples/Sunshower/assets");
+    try {
+        var f = port.Create(app.Assets);
+        var deck = panel.Deck(app,f);
+        try { Exercise(app,f,deck); }
+        finally { deck.Dispose(); }
+    } finally { app.Close(); }
+    stdio.Console.PrintLine("Sunshower tests passed ("+backend+")");
+}

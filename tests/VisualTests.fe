@@ -194,6 +194,32 @@ def Lake(app: rk.Application, rt: render.RenderTarget) {
         for (var i=65; i<115; i+=1) { delta += math.Abs(a.GetPixel(64,i)[0]-b.GetPixel(64,i)[0]); }
         Check(delta>25,"animated water normals");
     }
+    // Two visible horizontal receivers share a shader but sample different views.
+    var pixel = "Texture2D plane:register(t1), prior:register(t2);\n"+
+        "SamplerState s_rkPlanar:register(s1), s_rkSceneColor:register(s2);\n"+
+        "float4 main(float4 p:SV_POSITION):SV_TARGET { float2 uv=p.xy/129;"+
+        "return float4(plane.Sample(s_rkPlanar,float2(1-uv.x,uv.y)).r,"+
+        "prior.Sample(s_rkSceneColor,uv).b,0,1); }";
+    var custom = rk.ShaderMaterial(app.Device,app.Assets.ReadText("rk://shaders/Mesh.hlsl"),pixel);
+    custom.PlanarReflection = true;
+    custom.SceneColor = true;
+    plane.Surface = custom;
+    plane.Position = math.Vec3.Create(-15,0,0);
+    var upper = rk.Mesh(plane.Geometry,custom);
+    upper.Rotation = plane.Rotation;
+    upper.Position = math.Vec3.Create(15,0.5,0);
+    s.Add(upper);
+    s.Background = [0,0,1,1];
+    var split = Frame(app,s,c,rt);
+    if (split!=null) {
+        var left = split.GetPixel(60,87);
+        var right = split.GetPixel(68,87);
+        Check(left[0]>210 && right[0]<20 && split.GetPixel(68,65)[0]>210,"two reflection heights");
+        Check(left[1]>210 && right[1]>210,"scene color before each layer");
+    }
+    s.Remove(upper);
+    plane.Position = math.Vec3.Zero();
+    s.Background = [0,0,0,1];
     plane.Surface = rk.StandardMaterial(0,0,0,0,0.1);
     var plain = Frame(app,s,c,rt);
     s.Post.Add(rk.SSR(1));
@@ -253,7 +279,7 @@ def Effects(app: rk.Application, rt: render.RenderTarget) {
 def main() {
     var backend = "d3d11";
     if (os.Args().Length>0) { backend = os.Args()[0]; }
-    var app = rk.Application(128,128,"Visual",backend,"src/shaders",true);
+    var app = rk.Application(128,128,"Visual",backend,true);
     try {
         var rt = render.RenderTarget.Create(app.Device,129,129);
         Sky(app,rt);

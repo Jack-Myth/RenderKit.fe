@@ -69,7 +69,7 @@ def CheckNormalMap(app: rk.Application, scene: rk.Scene, target: render.RenderTa
 }
 
 def CheckLighting(app: rk.Application, scene: rk.Scene, target: render.RenderTarget) {
-    scene.Environment = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
+    scene.Environment = render.Texture.LoadHdr(app.Device,"examples/shared/environments/Studio.hdr");
     var m = rk.StandardMaterial(1,0.8,0.3,1,0.09);
     var ball = rk.Mesh(rk.SphereGeometry(0.85,64,40),m);
     scene.Add(ball);
@@ -118,7 +118,7 @@ def CheckLighting(app: rk.Application, scene: rk.Scene, target: render.RenderTar
 def main() {
     var backend = "d3d11";
     if (os.Args().Length > 0) { backend = os.Args()[0]; }
-    var app = rk.Application(256,160,"RenderKit HDR tests",backend,"src/shaders",true);
+    var app = rk.Application(256,160,"RenderKit HDR tests",backend,true);
     try {
         var target = render.RenderTarget.Create(app.Device,128,128);
         var scene = rk.Scene();
@@ -131,7 +131,7 @@ def main() {
             CheckNormalMap(app,scene,target);
             CheckLighting(app,scene,target);
         } else {
-            scene.Environment = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
+            scene.Environment = render.Texture.LoadHdr(app.Device,"examples/shared/environments/Studio.hdr");
             scene.Post.Passes[0].Enabled = true;
             scene.Add(rk.Mesh(rk.BoxGeometry(),rk.StandardMaterial()));
             Draw(app,scene,target);

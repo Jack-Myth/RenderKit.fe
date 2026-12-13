@@ -111,7 +111,7 @@ def Helpers(app: rk.Application, t: render.RenderTarget) {
 def main() {
     var backend = "d3d11";
     if (os.Args().Length>0) { backend = os.Args()[0]; }
-    var app = rk.Application(256,256,"Primitive tests",backend,"src/shaders",true);
+    var app = rk.Application(256,256,"Primitive tests",backend,true);
     try {
         var t = render.RenderTarget.Create(app.Device,128,128);
         Blending(app,t);

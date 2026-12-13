@@ -1,0 +1,11 @@
+{
+  "name": "Eclipse",
+  "entry": "Main.fe",
+  "outputDir": "../../dist",
+  "gui": true,
+  "icon": "../../tools/RenderKit.ico",
+  "assets": [
+    "../../src/shaders>rk/shaders",
+    "assets"
+  ]
+}

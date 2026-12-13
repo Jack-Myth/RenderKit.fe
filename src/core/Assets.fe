@@ -1,0 +1,115 @@
+import stdio;
+import os;
+import text;
+
+// The runner supplies absolute roots. An extracted application always takes
+// precedence, including when launched from another development environment.
+export def Bundled() { return os.GetEnv("FEATHER_BUNDLE_DIR")!=""; }
+
+def Root() {
+    var dir = os.GetEnv("RENDERKIT_ROOT");
+    if (dir=="") { return os.Cwd(); }
+    return dir;
+}
+
+def Library() {
+    if (Bundled()) { return stdio.Paths.Join(os.GetEnv("FEATHER_BUNDLE_DIR"),"rk"); }
+    return stdio.Paths.Join(Root(),"src");
+}
+
+export def Shaders() { return stdio.Paths.Join(Library(),"shaders"); }
+
+def Under(root: string, path: string) {
+    var rel = stdio.Paths.Normalize(path).Replace("\\","/");
+    if (path.Contains(":") || rel.StartsWith("/") || rel==".." || rel.StartsWith("../")) {
+        throw Error("Invalid asset path: "+path);
+    }
+    return stdio.Paths.Join(root,rel);
+}
+
+export class Paths {
+    private var project: string;
+    private var shared: string;
+    private var library: string;
+
+    def Paths(directory = "") {
+        this.library = Library();
+        if (Bundled()) {
+            var root = os.GetEnv("FEATHER_BUNDLE_DIR");
+            this.project = stdio.Paths.Join(root,"assets");
+            this.shared = stdio.Paths.Join(root,"shared");
+        } else {
+            this.shared = stdio.Paths.Join(Root(),"examples","shared");
+            if (directory=="") { directory = os.GetEnv("RENDERKIT_ASSETS"); }
+            if (directory=="") { directory = "assets"; }
+            this.project = stdio.Paths.Join(os.Cwd(),directory);
+        }
+    }
+
+    def Resolve(path: string) {
+        if (path.StartsWith("rk://")) { return Under(this.library,path.Substring(5)); }
+        if (path.StartsWith("shared://")) { return Under(this.shared,path.Substring(9)); }
+        return Under(this.project,path);
+    }
+}
+
+def Line(file: string, n: number) {
+    return text.Format("#line {} \"",n)+file.Replace("\\","/").Replace("\"","_")+"\"\n";
+}
+
+// Expand literal includes before the backend compiles each variant. Keep the
+// original line numbers when returning from nested includes.
+class Expansion {
+    private var stack: Array<string> = [];
+    private var library: string;
+
+    def Expansion() { this.library = Shaders(); }
+
+    def Read(file: string): string {
+        var path = stdio.Paths.RealPath(file);
+        if (this.stack.Contains(path)) { throw Error("Circular HLSL include: "+path+" from "+file); }
+        if (this.stack.Length>=48) { throw Error("HLSL includes too deep at "+path); }
+        var source = stdio.IO.ReadAllText(path);
+        var output = Line(path,1);
+        if (!source.Contains("#")) { return output+source; }
+        this.stack.Add(path);
+        var lines = source.Split("\n");
+        var start = 0;
+        var offset = 0;
+        var block = false;
+        for (var i=0; i<lines.Length; i+=1) {
+            var line = lines[i] as string;
+            var code = line.Trim();
+            if (block) {
+                var end = code.IndexOf("*/");
+                if (end<0) { offset += line.Length+1; continue; }
+                code = code.Substring(end+2).TrimStart();
+                block = false;
+            }
+            var comment = code.IndexOf("//");
+            if (comment>=0) { code = code.Substring(0,comment).TrimEnd(); }
+            var open = code.LastIndexOf("/*");
+            if (open>=0 && code.LastIndexOf("*/")<open) { block = true; }
+            if (code.StartsWith("#")) {
+                var directive = code.Substring(1).TrimStart();
+                if (directive.StartsWith("include")) {
+                    var token = directive.Substring(7).Trim();
+                    var child = "";
+                    if (token.StartsWith("\"") && token.EndsWith("\"") && token.Length>2) {
+                        child = stdio.Paths.Join(stdio.Paths.Parent(path),token.Substring(1,token.Length-2));
+                    } else if (token.StartsWith("<rk/") && token.EndsWith(">") && token.Length>5) {
+                        child = Under(this.library,token.Substring(4,token.Length-5));
+                    } else { throw Error(text.Format("{}({}): invalid #include",path,i+1)); }
+                    output += source.Substring(start,offset-start)+this.Read(child)+"\n"+Line(path,i+2);
+                    start = offset+line.Length+1;
+                }
+            }
+            offset += line.Length+1;
+        }
+        this.stack.Pop();
+        if (start<source.Length) { output += source.Substring(start); }
+        return output;
+    }
+}
+
+export def Hlsl(file: string) { return Expansion().Read(file); }

@@ -33,12 +33,24 @@ export class Ray {
     var Near: number;
     var Far: number;
     var Eye: math.Vec3;
+    var Forward: math.Vec3;
+    var Right: math.Vec3;
+    var Up: math.Vec3;
+
+    def Orient(forward: math.Vec3, up: math.Vec3) {
+        this.Forward = forward;
+        this.Right = forward.Cross(up).Normalize();
+        this.Up = this.Right.Cross(forward);
+    }
 
     def Ray(origin: math.Vec3, direction: math.Vec3, near = 0, far = 1e30) {
         if (direction.Length()==0 || near<0 || near>far) { throw Error("invalid ray"); }
         this.Origin = origin;
         this.Eye = origin;
         this.Direction = direction.Normalize();
+        var up = math.Vec3.UnitY();
+        if (math.Abs(this.Direction.Y)>0.99) { up = math.Vec3.UnitZ(); }
+        this.Orient(this.Direction,up);
         this.Near = near;
         this.Far = far;
     }
@@ -85,6 +97,7 @@ export def Screen(camera: cam.Camera, x: number, y: number, rect: Viewport): Ray
     var scale = 1/axis.Dot(forward);
     var result = Ray(origin,axis,camera.Near*scale,camera.Far*scale);
     result.Eye = camera.Position;
+    result.Orient(forward,camera.Up);
     return result;
 }
 
@@ -167,10 +180,11 @@ export class Triangles {
         return math.Vec2.Create(this.vertices.GetFloat32(k),this.vertices.GetFloat32(k+4));
     }
 
-    def Trace(ray: Ray, world: math.Mat4, winding: number, hit: Contact) {
+    def Trace(ray: Ray, world: math.Mat4, winding: number, limit: number, all: bool) {
+        var hits: Array<Contact> = [];
         this.points.SetLength(0);
         this.points.SetLength(this.count);
-        var changed = false;
+        var hit = Contact(limit);
         for (var index=this.first; index+2<this.end; index+=3) {
             var i = this.Index(index);
             var j = this.Index(index+1);
@@ -188,14 +202,55 @@ export class Triangles {
             var v = ray.Direction.Dot(q)/det;
             if (v<0 || u+v>1) { continue; }
             var t = ac.Dot(q)/det;
-            if (t<ray.Near || t>hit.Distance || (hit.FaceIndex>=0 && t==hit.Distance)) { continue; }
+            if (t<ray.Near || t>limit || (!all && hits.Length>0 && t>=hit.Distance)) { continue; }
+            if (all && hits.Length>0) { hit = Contact(t); }
+            if (all || hits.Length==0) { hits.Add(hit); }
             hit.Distance = t;
             hit.FaceIndex = math.Floor(index/3);
             hit.Barycentric = math.Vec3.Create(1-u-v,u,v);
             hit.UV = this.UV(i).Scale(1-u-v).Add(this.UV(j).Scale(u)).Add(this.UV(k).Scale(v));
             hit.Normal = ab.Cross(ac).Normalize().Scale(math.Sign(det));
-            changed = true;
         }
-        return changed;
+        return hits;
     }
+}
+
+// Minimize distance between the finite ray interval and a finite segment.
+// The degenerate case also handles points.
+export def Segment(ray: Ray, a: math.Vec3, b: math.Vec3, threshold: number) {
+    var edge = b.Sub(a);
+    var origin = a.Sub(ray.Origin);
+    var along = edge.Dot(ray.Direction);
+    var depth = origin.Dot(ray.Direction);
+    var length2 = edge.Dot(edge);
+    var denom = length2-along*along;
+    var u = 0;
+    if (denom>1e-12*length2) {
+        u = math.Clamp((depth*along-origin.Dot(edge))/denom,0,1);
+    }
+    var t = math.Clamp(depth+along*u,ray.Near,ray.Far);
+    if (length2>0) { u = math.Clamp((t*along-origin.Dot(edge))/length2,0,1); }
+    var distance = origin.Add(edge.Scale(u)).Sub(ray.Direction.Scale(t)).Length();
+    if (distance>threshold) { return -1; }
+    return t;
+}
+
+// Match the view-space quad expansion and rotation in Primitive.hlsl.
+export def Billboard(ray: Ray, center: math.Vec3, width: number, height: number, angle: number): Contact {
+    var denom = ray.Direction.Dot(ray.Forward);
+    if (width<=0 || height<=0 || math.Abs(denom)<1e-8) { return null; }
+    var t = center.Sub(ray.Origin).Dot(ray.Forward)/denom;
+    if (t<ray.Near || t>ray.Far) { return null; }
+    var offset = ray.At(t).Sub(center);
+    var x = offset.Dot(ray.Right);
+    var y = offset.Dot(ray.Up);
+    var c = math.Cos(angle);
+    var s = math.Sin(angle);
+    var u = 0.5+(x*c+y*s)/width;
+    var v = 0.5+(x*s-y*c)/height;
+    if (u<0 || u>1 || v<0 || v>1) { return null; }
+    var hit = Contact(t);
+    hit.Normal = ray.Forward.Scale(-1);
+    hit.UV = math.Vec2.Create(u,v);
+    return hit;
 }

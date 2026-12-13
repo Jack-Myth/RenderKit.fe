@@ -1,4 +1,8 @@
+import resources from "./core/Assets";
 import math;
+import collections;
+import os;
+import text;
 import model from "./core/Modeling";
 import prim from "./core/Primitives";
 import pick from "./core/Picking";
@@ -160,7 +164,7 @@ export class StandardMaterial extend Material {
     }
 }
 
-// All visible mirrors share one horizontal plane and one HDR reflection pass.
+// Each distinct world height uses one shared HDR reflection pass.
 export class MirrorMaterial extend StandardMaterial {
     var Reflectivity = 1;
     var WaveStrength = 0;
@@ -178,18 +182,11 @@ export class WaterMaterial extend MirrorMaterial {
     }
 }
 
-def ShaderSource(path: string, source: string) {
-    return "#line 1 \""+path.Replace("\\","/").Replace("\"","_")+"\"\n"+source;
-}
-
-// The default vertex shader exposes UV0, world normal and world position.
-export class ShaderMaterial extend Material {
-    private var pass: lighting.SurfacePass;
+// A program owns the compiled variants. Material parameters stay per instance.
+export class ShaderProgram {
     private var device: render.Device;
-    private var parameters: Array<render.Uniform> = [];
-    private var values: Array<Array<number>> = [];
-
-    def ShaderMaterial(device: render.Device, vertex: string, fragment: string) {
+    private var pass: lighting.SurfacePass;
+    def ShaderProgram(device: render.Device, vertex: string, fragment: string) {
         this.device = device;
         this.pass = lighting.SurfacePass(device,vertex,fragment);
         this.pass.Prepare(false);
@@ -220,13 +217,13 @@ export class ShaderMaterial extend Material {
         this.nextPoll = time.Monotonic()+this.ReloadInterval;
         try {
             this.reading = true;
-            var vs = stdio.IO.ReadAllText(this.vertexFile);
-            var ps = stdio.IO.ReadAllText(this.fragmentFile);
+            var vs = resources.Hlsl(this.vertexFile);
+            var ps = resources.Hlsl(this.fragmentFile);
             this.reading = false;
             if (this.seenVertex==vs && this.seenFragment==ps && this.seenVertex!="") { return false; }
             this.seenVertex = vs;
             this.seenFragment = ps;
-            var candidate = lighting.SurfacePass(this.device,ShaderSource(this.vertexFile,vs),ShaderSource(this.fragmentFile,ps));
+            var candidate = lighting.SurfacePass(this.device,vs,ps);
             candidate.Match(this.pass);
             this.pass.Dispose();
             this.pass = candidate;
@@ -240,6 +237,28 @@ export class ShaderMaterial extend Material {
             this.LastError = message;
             return false;
         }
+    }
+
+    def Bind(skin: bool, blend: bool, instanced: bool) {
+        if (this.vertexFile!="" && time.Monotonic()>=this.nextPoll) { this.Refresh(); }
+        this.pass.Bind(skin,blend,instanced);
+    }
+}
+
+// The default vertex shader exposes UV0, world normal and world position.
+export class ShaderMaterial extend Material {
+    // Request an independent horizontal reflection and/or a linear color snapshot.
+    var PlanarReflection = false;
+    var SceneColor = false;
+    var Program: ShaderProgram;
+    private var device: render.Device;
+    private var parameters: Array<render.Uniform> = [];
+    private var values: Array<Array<number>> = [];
+
+    def ShaderMaterial(device: render.Device, vertex: string, fragment: string, program: ShaderProgram = null) {
+        this.device = device;
+        if (program==null) { program = ShaderProgram(device,vertex,fragment); }
+        this.Program = program;
     }
 
     def SetVec4(name: string, x: number, y = 0, z = 0, w = 0) {
@@ -256,8 +275,7 @@ export class ShaderMaterial extend Material {
     }
 
     def Bind(skin: bool, instanced: bool) {
-        if (this.vertexFile!="" && time.Monotonic()>=this.nextPoll) { this.Refresh(); }
-        this.pass.Bind(skin,this.AlphaMode == "BLEND",instanced);
+        this.Program.Bind(skin,this.AlphaMode == "BLEND",instanced);
         for (var i = 0; i < this.parameters.Length; i += 1) {
             this.device.SetUniform(this.parameters[i],this.values[i]);
         }
@@ -274,22 +292,65 @@ export class ShaderMaterial extend Material {
     }
 }
 
-export def FragmentMaterial(device: render.Device, fragment: string, shaders = "src/shaders") {
-    return ShaderMaterial(device,lighting.Source(shaders,"Mesh"),fragment);
+export def FragmentMaterial(device: render.Device, fragment: string) {
+    return ShaderMaterial(device,lighting.Source(resources.Shaders(),"Mesh"),fragment);
 }
 
-export def WatchShader(device: render.Device, vertexFile: string, fragmentFile: string) {
+def FileProgram(device: render.Device, vertexFile: string, fragmentFile: string) {
     try {
-        var vs = stdio.IO.ReadAllText(vertexFile);
-        var ps = stdio.IO.ReadAllText(fragmentFile);
-        var result = ShaderMaterial(device,ShaderSource(vertexFile,vs),ShaderSource(fragmentFile,ps));
-        result.Watch(vertexFile,fragmentFile,vs,ps);
-        return result;
+        var vs = resources.Hlsl(vertexFile);
+        var ps = resources.Hlsl(fragmentFile);
+        var program = ShaderProgram(device,vs,ps);
+        if (!resources.Bundled()) { program.Watch(vertexFile,fragmentFile,vs,ps); }
+        return program;
     } catch (err) { throw Error(vertexFile+" | "+fragmentFile+" - "+err.message); }
 }
 
-export def WatchFragment(device: render.Device, fragmentFile: string, shaders = "src/shaders") {
-    return WatchShader(device,stdio.Paths.Join(shaders,"Mesh.hlsl"),fragmentFile);
+// Explicit filesystem paths are useful for editors and external assets.
+export def WatchShader(device: render.Device, vertexFile: string, fragmentFile: string) {
+    return ShaderMaterial(device,"","",FileProgram(device,vertexFile,fragmentFile));
+}
+
+export def WatchFragment(device: render.Device, fragmentFile: string) {
+    return WatchShader(device,stdio.Paths.Join(resources.Shaders(),"Mesh.hlsl"),fragmentFile);
+}
+
+export class AssetManager {
+    private var device: render.Device;
+    private var paths: resources.Paths;
+    private var keys: Array<string> = [];
+    private var programs: Array<ShaderProgram> = [];
+
+    def AssetManager(device: render.Device, directory = "") {
+        this.device = device;
+        this.paths = resources.Paths(directory);
+    }
+
+    def Resolve(path: string) { return this.paths.Resolve(path); }
+    def ReadText(path: string) { return stdio.IO.ReadAllText(this.Resolve(path)); }
+    def ReadBytes(path: string) { return stdio.IO.ReadAllBytes(this.Resolve(path)); }
+    def LoadHdr(path: string) { return render.Texture.LoadHdr(this.device,this.Resolve(path)); }
+    def LoadTexture(path: string) {
+        return render.Texture.CreateFromImage(this.device,render.Image.Decode(this.ReadBytes(path)));
+    }
+
+    def LoadShaderMaterial(vertex: string, fragment: string) {
+        var vs = this.Resolve(vertex);
+        var ps = this.Resolve(fragment);
+        var key = vs+"|"+ps;
+        var index = this.keys.IndexOf(key);
+        if (index<0) {
+            var program = FileProgram(this.device,vs,ps);
+            index = this.keys.Length;
+            this.keys.Add(key);
+            this.programs.Add(program);
+        }
+        return ShaderMaterial(this.device,"","",this.programs[index]);
+    }
+
+    def LoadFragment(fragment: string) {
+        return this.LoadShaderMaterial("rk://shaders/Mesh.hlsl",fragment);
+    }
 }
 
 export class Group extend anim.Transform {
@@ -304,6 +365,32 @@ export class Group extend anim.Transform {
     def Parent(): Group { return this.parent; }
     def ChildCount() { return this.children.Length; }
     def Child(index: number) { return this.children[index]; }
+
+    def Find(name: string): Group {
+        if (this.Name==name) { return this; }
+        for (var i=0; i<this.children.Length; i+=1) {
+            var match = this.children[i].Find(name);
+            if (match!=null) { return match; }
+        }
+        return null;
+    }
+
+    def LocalToWorld(point: math.Vec3) { return this.WorldMatrix().TransformPoint(point); }
+    def WorldToLocal(point: math.Vec3) { return this.WorldMatrix().Inverse().TransformPoint(point); }
+
+    // For static attachments, bake the relative transform without decomposing
+    // shear introduced by non-uniformly scaled parents.
+    def Attach(child: Group) {
+        if (child==null) { throw Error("expected a child"); }
+        if (child.parent==this) { return; }
+        var relative = this.WorldMatrix().Inverse().Mul(child.WorldMatrix());
+        this.Add(child);
+        child.Position = math.Vec3.Zero();
+        child.Rotation = math.Vec3.Zero();
+        child.Scale = math.Vec3.One();
+        child.Quaternion = null;
+        child.Matrix = relative;
+    }
 
     def Add(child: Group) {
         if (child == null) { throw Error("expected a child"); }
@@ -407,6 +494,17 @@ export def AnimationClip(name = "") {
     var clip = anim.Clip();
     clip.Name = name;
     return clip;
+}
+
+def CollectTargets(root: Group, nodes: Array<anim.Transform>): void {
+    nodes.Add(root);
+    for (var i=0; i<root.ChildCount(); i+=1) { CollectTargets(root.Child(i),nodes); }
+}
+
+export def SubtreeClip(clip: anim.Clip, root: Group, exclude = false) {
+    var nodes: Array<anim.Transform> = [];
+    CollectTargets(root,nodes);
+    return clip.Filter(nodes,exclude);
 }
 
 export def CombineClips(name: string, clips: Array<anim.Clip>) {
@@ -686,6 +784,8 @@ export class Mesh extend Group {
     var Surface: Material;
 
     var FrustumCulled = true;
+    // Exclude distant backdrops from depth-based post effects.
+    var WriteGeometry = true;
     private var lastWorld: math.Mat4;
     private var lastGeometry: geo.Geometry;
     private var bounds: spatial.Bounds;
@@ -842,7 +942,8 @@ export def Ray(origin: math.Vec3, direction: math.Vec3, near = 0, far = 1e30) {
 }
 
 export class Intersection extend pick.Contact {
-    var Object: Mesh;
+    var Object: Group;
+    var PrimitiveIndex = -1;
     var Point: math.Vec3;
     var InstanceId = -1;
     def Intersection(far: number) { super(far); }
@@ -855,10 +956,66 @@ def Handedness(m: math.Mat4) {
     return math.Sign(x.Cross(y).Dot(z));
 }
 
+class RayQuery {
+    var All: bool;
+    var Limit: number;
+    var Hits: Array<Intersection> = [];
+
+    def RayQuery(ray: pick.Ray, all: bool) {
+        this.All = all;
+        this.Limit = ray.Far;
+    }
+
+    def Record(node: Group, ray: pick.Ray, source: pick.Contact, instance: number, primitive: number) {
+        if (source.Distance>this.Limit) { return; }
+        if (!this.All) {
+            if (this.Hits.Length>0 && source.Distance>=this.Limit) { return; }
+            this.Limit = source.Distance;
+            this.Hits.SetLength(0);
+        }
+        var hit = Intersection(source.Distance);
+        hit.Object = node;
+        hit.InstanceId = instance;
+        hit.PrimitiveIndex = primitive;
+        hit.Point = ray.At(source.Distance);
+        hit.FaceIndex = source.FaceIndex;
+        hit.UV = source.UV;
+        hit.Normal = source.Normal;
+        hit.Barycentric = source.Barycentric;
+        this.Hits.Add(hit);
+    }
+}
+
 export class Raycaster {
-    private def Test(mesh: Mesh, ray: pick.Ray, hit: Intersection) {
+    var PointThreshold = 0.05;
+    var LineThreshold = 0.05;
+
+    private def TestPrimitives(batch: Primitives, ray: pick.Ray, query: RayQuery) {
+        var world = batch.WorldMatrix();
+        var sx = world.TransformDirection(math.Vec3.UnitX()).Length();
+        var sy = world.TransformDirection(math.Vec3.UnitY()).Length();
+        for (var i=0; i<batch.Items.Length; i+=1) {
+            var item = batch.Items[i];
+            var a = world.TransformPoint(item.Position);
+            if (batch.Kind=="sprites") {
+                var hit = pick.Billboard(ray,a,sx*item.Size,sy*item.Size,item.Rotation);
+                if (hit!=null) { query.Record(batch,ray,hit,-1,i); }
+            } else {
+                var threshold = this.PointThreshold;
+                var b = a;
+                if (batch.Kind=="lines") {
+                    threshold = this.LineThreshold;
+                    b = world.TransformPoint(item.End);
+                }
+                var t = pick.Segment(ray,a,b,threshold);
+                if (t>=0 && t<=query.Limit) { query.Record(batch,ray,pick.Contact(t),-1,i); }
+            }
+        }
+    }
+
+    private def Test(mesh: Mesh, ray: pick.Ray, query: RayQuery) {
         var world = mesh.WorldMatrix();
-        if (!ray.Intersects(mesh.BoundsAt(world),hit.Distance)) { return; }
+        if (!ray.Intersects(mesh.BoundsAt(world),query.Limit)) { return; }
         var bones: Array<math.Mat4> = [];
         if (mesh.Skin!=null) {
             for (var j=0; j<mesh.Skin.Joints.Length; j+=1) {
@@ -874,36 +1031,42 @@ export class Raycaster {
             if (mesh is InstancedMesh) {
                 instance = i;
                 m = world.Mul((mesh as InstancedMesh).GetMatrixAt(i));
-                if (!ray.Intersects(mesh.Geometry.Bounds().Transform(m),hit.Distance)) { continue; }
+                if (!ray.Intersects(mesh.Geometry.Bounds().Transform(m),query.Limit)) { continue; }
             }
             var winding = Handedness(m);
             if (winding==0) { continue; }
             if (mesh.Surface.DoubleSided) { winding = 0; }
-            if (triangles.Trace(ray,m,winding,hit)) {
-                hit.Object = mesh;
-                hit.InstanceId = instance;
-                hit.Point = ray.At(hit.Distance);
-            }
+            var contacts = triangles.Trace(ray,m,winding,query.Limit,query.All);
+            for (var j=0; j<contacts.Length; j+=1) { query.Record(mesh,ray,contacts[j],instance,-1); }
         }
     }
 
-    private def Visit(node: Group, ray: pick.Ray, hit: Intersection): void {
+    private def Visit(node: Group, ray: pick.Ray, query: RayQuery): void {
         if (!node.Visible || !node.Pickable || node.Scale.X==0 || node.Scale.Y==0 || node.Scale.Z==0) { return; }
-        if (node is Mesh) { this.Test(node as Mesh,ray,hit); }
+        if (node is Mesh) { this.Test(node as Mesh,ray,query); }
+        if (node is Primitives) { this.TestPrimitives(node as Primitives,ray,query); }
         if (node is LOD) {
             var distance = node.WorldMatrix().TransformPoint(math.Vec3.Zero()).Sub(ray.Eye).Length();
-            this.Visit((node as LOD).Select(distance),ray,hit);
+            this.Visit((node as LOD).Select(distance),ray,query);
             return;
         }
-        for (var i=0; i<node.ChildCount(); i+=1) { this.Visit(node.Child(i),ray,hit); }
+        for (var i=0; i<node.ChildCount(); i+=1) { this.Visit(node.Child(i),ray,query); }
     }
 
     def Cast(root: Group, ray: pick.Ray): Intersection {
         if (ray==null) { return null; }
-        var hit = Intersection(ray.Far);
-        this.Visit(root,ray,hit);
-        if (hit.Object==null) { return null; }
-        return hit;
+        var query = RayQuery(ray,false);
+        this.Visit(root,ray,query);
+        if (query.Hits.Length==0) { return null; }
+        return query.Hits[0];
+    }
+
+    def CastAll(root: Group, ray: pick.Ray): Array<Intersection> {
+        if (ray==null) { return []; }
+        var query = RayQuery(ray,true);
+        this.Visit(root,ray,query);
+        collections.Sort(query.Hits,@(a: Intersection,b: Intersection) { return a.Distance-b.Distance; });
+        return query.Hits;
     }
 }
 
@@ -1187,6 +1350,52 @@ export class GltfAsset {
         if (this.shared==null) { return; }
         this.shared.Release();
         this.shared = null;
+    }
+}
+
+// One device owns the cache. Eviction only releases the template's reference.
+export class GltfCache {
+    private var device: render.Device;
+    private var entries: collections.Map<string,GltfAsset>;
+
+    def GltfCache(device: render.Device) {
+        this.device = device;
+        this.entries = collections.Map<string,GltfAsset>.Create();
+    }
+
+    private def Path(path: string) {
+        if (!stdio.Paths.IsAbsolute(path)) { path = stdio.Paths.Join(os.Cwd(),path); }
+        return stdio.Paths.Normalize(path);
+    }
+
+    def Count() { return this.entries.Count; }
+
+    def Load(path: string, sceneIndex = -1): GltfModel {
+        var file = this.Path(path);
+        var key = text.FormatInt(sceneIndex)+"|"+file;
+        if (this.entries.Has(key)) { return this.entries[key].Instantiate(); }
+        var asset = GltfAsset(this.device,render.GltfDocument.Load(file),sceneIndex);
+        try {
+            var model = asset.Instantiate();
+            this.entries[key] = asset;
+            return model;
+        } catch (err) {
+            asset.Dispose();
+            throw err;
+        }
+    }
+
+    def Evict(path: string, sceneIndex = -1) {
+        var key = text.FormatInt(sceneIndex)+"|"+this.Path(path);
+        if (!this.entries.Has(key)) { return false; }
+        this.entries[key].Dispose();
+        return this.entries.Remove(key);
+    }
+
+    def Clear() {
+        var entries = this.entries.Values();
+        for (var i=0; i<entries.Length; i+=1) { entries[i].Dispose(); }
+        this.entries.Clear();
     }
 }
 
@@ -1527,6 +1736,7 @@ class DrawItem {
         if (item==null) { return; }
         this.Glass = item.Surface is StandardMaterial && !item.Surface.Unlit &&
                      (item.Surface as StandardMaterial).Transmission>0;
+        if (item.Surface is ShaderMaterial) { this.Glass = (item.Surface as ShaderMaterial).SceneColor; }
         this.Caster = !this.Glass && caster && item.Surface.AlphaMode!="BLEND";
         if (item.FrustumCulled) { this.Bounds = item.BoundsAt(world); }
         this.Item = item; this.Receive = receive;
@@ -1536,7 +1746,10 @@ class DrawItem {
 var renderSerial = 0;
 
 export class Renderer {
-    private var mirror: lighting.Buffer;
+    private var mirrors: Array<lighting.Buffer> = [];
+    private var heights: Array<number> = [];
+    private var planar: render.Uniform;
+    private var sceneColor: render.Uniform;
     private var packs: Array<lighting.OpticalMaps> = [];
     private var air: render.Uniform;
     private var glass: Array<DrawItem> = [];
@@ -1581,9 +1794,12 @@ export class Renderer {
     var GeometryDrawCalls: number;
     var DrawCalls: number;
 
-    def Renderer(device: render.Device, shaders = "src/shaders") {
+    def Renderer(device: render.Device) {
+        var shaders = resources.Shaders();
         lighting.RequireBackend(device.GetBackend());
         this.device = device;
+        this.planar = render.Uniform.Create(device,"s_rkPlanar","Sampler");
+        this.sceneColor = render.Uniform.Create(device,"s_rkSceneColor","Sampler");
         this.air = render.Uniform.Create(device,"u_rkAir","Vec4",6);
         this.settings = render.Uniform.Create(device,"u_rkScene","Vec4");
         this.deform = render.Uniform.Create(device,"u_rkDeform","Vec4");
@@ -1760,7 +1976,7 @@ export class Renderer {
             if (pbr is MirrorMaterial) {
                 if (tile>0 || pbr.EmissiveMap!=null) { throw Error("mirror reserves the layer texture"); }
                 var mirror = pbr as MirrorMaterial;
-                emissionMap = this.mirror.Texture;
+                emissionMap = this.Reflection(world);
                 reflection = mirror.Reflectivity;
                 if (pbr is WaterMaterial) { reflection = -reflection; }
                 waves = mirror.WaveStrength;
@@ -1784,7 +2000,12 @@ export class Renderer {
             }
             if (mat is MatcapMaterial) { unlit = 2; }
             d.SetUniform(this.surface,[mat.Gloss,mat.Emission,unlit,steps]);
-            if (mat is ShaderMaterial) { (mat as ShaderMaterial).Bind(skin,instanced); }
+            if (mat is ShaderMaterial) {
+                var shader = mat as ShaderMaterial;
+                if (shader.PlanarReflection) { d.SetTexture(1,this.planar,this.Reflection(world)); }
+                if (shader.SceneColor) { d.SetTexture(2,this.sceneColor,this.snapshot); }
+                shader.Bind(skin,instanced);
+            }
             else { this.basic.Bind(skin,blend,instanced); }
         }
         if (instanced) { (mesh as InstancedMesh).Submit(d); }
@@ -1802,7 +2023,7 @@ export class Renderer {
             d.SetViewTransform(this.view,this.composer.Projection);
             for (var i=0; i<items.Length; i+=1) {
                 var draw = items[i];
-                if (draw.Batch!=null || draw.Item.Surface.AlphaMode=="BLEND") { continue; }
+                if (draw.Batch!=null || !draw.Item.WriteGeometry || draw.Item.Surface.AlphaMode=="BLEND") { continue; }
                 if (draw.Bounds!=null && !frustum.Intersects(draw.Bounds)) { continue; }
                 this.DrawMesh(draw.Item,draw.World,false,false,mode);
             }
@@ -2028,24 +2249,38 @@ export class Renderer {
         return values;
     }
 
+    private def Reflective(m: Material) {
+        if (m is ShaderMaterial) { return (m as ShaderMaterial).PlanarReflection; }
+        return m is MirrorMaterial;
+    }
+
+    private def Reflection(world: math.Mat4) {
+        var index = this.heights.IndexOf(world.Get(1,3));
+        if (index<0) { throw Error("missing reflection plane"); }
+        return this.mirrors[index].Texture;
+    }
+
     private def Reflect(scene: Scene, camera: cam.Camera, items: Array<DrawItem>, w: number, h: number) {
-        var found = false;
-        var level = 0;
+        this.heights.SetLength(0);
         for (var i=0; i<items.Length; i+=1) {
             var entry = items[i];
-            if (entry.Item==null || !(entry.Item.Surface is MirrorMaterial)) { continue; }
+            if (entry.Item==null || !this.Reflective(entry.Item.Surface)) { continue; }
             var y = entry.World.Get(1,3);
-            if (found && math.Abs(y-level)>0.0001) { throw Error("mirrors must share a height"); }
-            level = y;
-            found = true;
+            if (!this.heights.Contains(y)) { this.heights.Add(y); }
         }
-        if (this.mirror!=null && (!found || this.mirror.Texture.Width!=w || this.mirror.Texture.Height!=h)) {
-            this.mirror.Dispose();
-            this.mirror = null;
+        if (this.mirrors.Length>0 && (this.mirrors[0].Texture.Width!=w || this.mirrors[0].Texture.Height!=h)) {
+            while (this.mirrors.Length>0) { this.mirrors.Pop().Dispose(); }
         }
-        if (!found) { return; }
+        while (this.mirrors.Length>this.heights.Length) { this.mirrors.Pop().Dispose(); }
+        for (var i=0; i<this.heights.Length; i+=1) {
+            if (i==this.mirrors.Length) { this.mirrors.Add(lighting.Buffer(this.device,w,h,true)); }
+            this.MirrorView(scene,camera,items,this.heights[i],this.mirrors[i].Target);
+        }
+    }
+
+    private def MirrorView(scene: Scene, camera: cam.Camera, items: Array<DrawItem>,
+                           level: number, target: render.RenderTarget) {
         var d = this.device;
-        if (this.mirror==null) { this.mirror = lighting.Buffer(d,w,h,true); }
         var c = cam.Camera();
         var p = camera.Position;
         var t = camera.Target;
@@ -2065,7 +2300,7 @@ export class Renderer {
         if (c.OrthoHeight>0) { perspective = 0; eye = eye.Sub(c.Target).Normalize(); }
         var env = 0;
         if (scene.Environment!=null) { env = 1; }
-        d.BeginPass(this.mirror.Target,{Color:scene.Background,Depth:1});
+        d.BeginPass(target,{Color:scene.Background,Depth:1});
         try {
             d.SetViewTransform(view,projection);
             d.SetUniform(this.air,air);
@@ -2076,7 +2311,7 @@ export class Renderer {
             d.SetUniform(this.eye,[eye.X,eye.Y,eye.Z,perspective]);
             for (var i=0; i<items.Length; i+=1) {
                 var draw = items[i];
-                if (draw.Item==null || draw.Glass || draw.Item.Surface is MirrorMaterial ||
+                if (draw.Item==null || draw.Glass || this.Reflective(draw.Item.Surface) ||
                     draw.Item.Surface.AlphaMode=="BLEND") { continue; }
                 if (draw.Bounds!=null && !frustum.Intersects(draw.Bounds)) { continue; }
                 this.DrawMesh(draw.Item,draw.World,false,draw.Receive,0,side);
@@ -2234,6 +2469,7 @@ export class ReflectionProbe {
 }
 
 export class Application {
+    var Assets: AssetManager;
     var Window: window.Window;
     var Device: render.Device;
     var Graphics: Renderer;
@@ -2256,12 +2492,13 @@ export class Application {
 
     def WasPressed(key: string) { return this.pressed.Contains(key); }
 
-    def Application(width = 1100, height = 720, title = "RenderKit", backend = "d3d11", shaders = "src/shaders", hidden = false) {
+    def Application(width = 1100, height = 720, title = "RenderKit", backend = "d3d11", hidden = false, directory = "") {
         lighting.RequireBackend(backend);
         this.Window = window.Create({Width: width, Height: height, Title: title, Resizable: true, HighDpi: true, Hidden: hidden});
         try {
             this.Device = render.Device.Create(this.Window, {Backend: backend, VSync: true});
-            this.Graphics = Renderer(this.Device, shaders);
+            this.Assets = AssetManager(this.Device,directory);
+            this.Graphics = Renderer(this.Device);
             this.clock = time.CreateClock();
         } catch (err) {
             this.Close();

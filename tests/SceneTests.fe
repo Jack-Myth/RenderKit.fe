@@ -148,7 +148,7 @@ def CheckBlend(app: rk.Application, rt: render.RenderTarget) {
 }
 
 def CheckHarbor(app: rk.Application) {
-    var doc = render.GltfDocument.Load("examples/Harbor.glb");
+    var doc = render.GltfDocument.Load("examples/shared/models/Harbor.glb");
     var image = render.Image.Decode(doc.GetImageBytes(0));
     Check(image.Width == 2 && image.Height == 10 && image.GetPixel(1,1)[1] == 57,"GLB embedded PNG");
     var island = rk.ImportGltf(app.Device,doc);
@@ -158,7 +158,7 @@ def CheckHarbor(app: rk.Application) {
 def main() {
     var backend = "d3d11";
     if (os.Args().Length > 0) { backend = os.Args()[0]; }
-    var app = rk.Application(320,240,"Scene tests",backend,"src/shaders",true);
+    var app = rk.Application(320,240,"Scene tests",backend,true);
     try {
         var rt = render.RenderTarget.Create(app.Device,256,256);
         CheckShadows(app,rt);

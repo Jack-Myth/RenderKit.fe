@@ -1,0 +1,236 @@
+import rk from "../../src/RenderKit";
+import pick from "../../src/core/Picking";
+import tools from "./Inspector";
+import ui from "../../vendor/FeatherWidget/fw/ui";
+import fw from "../../vendor/FeatherWidget/fw/app";
+import core from "../../vendor/FeatherWidget/fw/core";
+import controls from "../../vendor/FeatherWidget/fw/controls";
+import render;
+import text;
+import time;
+
+// RenderKit owns the native window, device and frame. FeatherWidget owns layout,
+// input routing, focus and controls. ImageView borrows the scene's color texture.
+export class Panel {
+    var Host: fw.UiWindow;
+    var Preview: controls.ImageView;
+    var Rect: pick.Viewport;
+    private var viewer: tools.Inspector;
+    private var target: render.RenderTarget;
+    private var texture: render.Texture;
+    private var file: controls.Label;
+    private var status: controls.Label;
+    private var stats: controls.Label;
+    private var notice: controls.Label;
+    private var messages: core.Widget;
+    private var scene: controls.Button;
+    private var camera: controls.Button;
+    private var clip: controls.Button;
+    private var material: controls.Button;
+    private var output: controls.Button;
+    private var play: controls.Button;
+    private var axes: controls.Checkbox;
+    private var lights: controls.Checkbox;
+    private var bones: controls.Checkbox;
+    private var cameras: controls.Checkbox;
+
+    private def Button(key: string, title: string) {
+        var v = this.viewer;
+        return ui.Button(title,@[v,key](): void { v.Command(key); });
+    }
+
+    private def Toggle(key: string, title: string) {
+        var v = this.viewer;
+        return ui.Checkbox(title).OnChange(@[v,key](checked: bool): void { v.Command(key); });
+    }
+
+    private def Row(label: string, button: controls.Button) {
+        return ui.HStack([ui.Label(label).Muted().Width(82),button.Flex().Height(37)])
+            .CrossAlign(core.Align.Center).Gap(6);
+    }
+
+    def Panel(v: tools.Inspector) {
+        this.viewer = v;
+        var d = v.App.Device;
+        var theme = ui.DarkTheme();
+        theme.Background = core.Color(0.065,0.081,0.105);
+        theme.Panel = core.Color(0.096,0.118,0.145);
+        theme.Surface = core.Color(0.144,0.171,0.207);
+        theme.SurfaceHover = core.Color(0.20,0.25,0.30);
+        theme.SurfaceActive = core.Color(0.1,0.14,0.17);
+        theme.Text = core.Color(0.92,0.95,0.98);
+        theme.TextMuted = core.Color(0.64,0.71,0.78);
+        theme.Border = core.Color(0.2,0.235,0.27);
+        theme.Accent = core.Color(0.35,0.91,0.77);
+        theme.AccentHover = core.Color(0.54,0.99,0.87);
+        theme.AccentActive = core.Color(0.29,0.73,0.64);
+        theme.TextOnAccent = theme.Background;
+        theme.FontSize = 17;
+        var host = ui.Window();
+        this.Host = host;
+        host.OsWindow = v.App.Window;
+        host.IsPrimary = true;
+        host.Context = core.UiContext(v.App.Window,d,render.Canvas2D.Create(d),fw.App.LoadDefaultFont(""),theme);
+        host.SyncMetrics(v.App.Window.GetMetrics());
+        host.OnDropFile(@[v](path: string, x: number, y: number): void { v.Open(path); });
+
+        this.Preview = ui.ImageView().ScaleMode(controls.ImageScale.Stretch);
+        this.file = ui.Label("").FontSize(18);
+        this.stats = ui.Label("").Muted();
+        this.stats.Width(156);
+        this.status = ui.Label("");
+        this.notice = ui.Label("").Color(core.Color(1,0.62,0.36));
+        this.messages = ui.ScrollView(this.notice).Height(58).MarginXY(20,4);
+        this.scene = this.Button("S","");
+        this.camera = this.Button("C","");
+        this.clip = this.Button("A","");
+        this.material = this.Button("M","");
+        this.output = this.Button("D","");
+        this.play = this.Button("P","");
+        this.axes = this.Toggle("X","坐标轴  X");
+        this.lights = this.Toggle("L","灯光  L");
+        this.bones = this.Toggle("B","骨骼  B");
+        this.cameras = this.Toggle("K","相机  K");
+        var panel = this;
+        var open = ui.Button("打开模型   O",@[panel](): void { panel.OpenDialog(); }).Primary();
+        var header = ui.HStack([
+            ui.Label("RenderKit").FontSize(25).Color(theme.Accent),
+            ui.Label("/   模型查看器").FontSize(19).Muted(),
+            ui.Spacer(), this.file, ui.Spacer(), open.Width(135).Height(36)
+        ]).Gap(18).CrossAlign(core.Align.Center).PaddingXY(22,10);
+        var exposure = ui.Slider(0,2,v.Scene.EnvironmentIntensity).Step(0.05)
+            .OnChange(@[v](value: number): void { v.Scene.EnvironmentIntensity = value; });
+        var inspector = ui.VStack([
+            ui.HStack([ui.Label("场景检查器").FontSize(23),ui.Spacer(),ui.Label("glTF 2.0").Color(theme.Accent)])
+                .CrossAlign(core.Align.Center),
+            ui.Divider(), this.Row("场景   S",this.scene), this.Row("相机   C",this.camera),
+            this.Row("动画   A",this.clip),this.play.Height(34),ui.Divider(),
+            this.Row("材质   M",this.material), this.Row("视图   D",this.output),
+            ui.HStack([ui.Label("环境光").Muted().Width(82),exposure.Flex()]).Gap(6).CrossAlign(core.Align.Center),
+            ui.Divider(),ui.Label("辅助线").FontSize(20),
+            ui.HStack([this.axes.Flex(),this.cameras.Flex()]).Gap(12),
+            ui.HStack([this.bones.Flex(),this.lights.Flex()]).Gap(12),
+            ui.Divider(),
+            ui.HStack([this.Button("F","聚焦   F").Flex(),this.Button("R","重置   R").Flex()]).Gap(12)
+        ]).Gap(13).Padding(22);
+        var sidebar = ui.Panel(ui.ScrollView(inspector)).Radius(0).Border(theme.Border,0).Width(310);
+        var footer = ui.HStack([this.status,ui.Spacer(),ui.Label("左键旋转    右键平移    滚轮缩放").Muted(),
+            ui.Spacer(),this.stats,ui.Label(d.GetBackend()).Color(theme.Accent)]).Gap(16)
+            .CrossAlign(core.Align.Center).PaddingXY(22,10);
+        host.SetContent(ui.VStack([
+            ui.Panel(header).Radius(0).Border(theme.Border,0), ui.Divider(),
+            ui.HStack([this.Preview.Flex(),sidebar]).Flex(), ui.Divider(), this.messages, footer
+        ]));
+    }
+
+    private def OpenDialog(): void {
+        var v = this.viewer;
+        var host = this.Host;
+        host.OpenFileDialog([{Name:"glTF 2.0",Pattern:"gltf;glb"}],"",false,
+            @[v](files: Array<string>, error: string): void {
+                if (error!="") { v.Message = error; }
+                else if (files.Length>0) { v.Open(files[0]); }
+            });
+    }
+
+    private def SyncLabels() {
+        var v = this.viewer;
+        this.file.SetText(v.File);
+        var name = v.Model.Name;
+        if (name=="") { name = "默认场景"; }
+        if (v.SceneCount>1) { name = text.FormatInt(v.SceneIndex+1)+" / "+text.FormatInt(v.SceneCount)+"   "+name; }
+        this.scene.SetText(name).Enabled(v.SceneCount>1);
+        var camera = "透视";
+        if (v.CameraIndex==1) { camera = "正交"; }
+        if (v.CameraIndex>1) { camera = "内置相机 "+text.FormatInt(v.CameraIndex-1); }
+        this.camera.SetText(camera);
+        var clip = "初始姿势";
+        if (v.ClipIndex>=0) {
+            clip = v.Model.Animations[v.ClipIndex].Name;
+            if (clip=="") { clip = "片段 "+text.FormatInt(v.ClipIndex+1); }
+        }
+        this.clip.SetText(clip).Enabled(v.Model.Animations.Length>0);
+        var play = "暂停播放   P";
+        if (v.Model.Mixer.Paused || v.ClipIndex<0) { play = "继续播放   P"; }
+        this.play.SetText(play).Enabled(v.ClipIndex>=0);
+        var materials: Array<string> = ["原始材质","白模","UV 网格"];
+        var outputs: Array<string> = ["彩色","法线","深度","运动矢量"];
+        this.material.SetText(materials[v.MaterialIndex]);
+        this.output.SetText(outputs[v.OutputIndex]);
+        this.axes.Checked = v.Guides.Axes;
+        this.bones.Checked = v.Guides.Bones;
+        this.cameras.Checked = v.Guides.Cameras;
+        this.lights.Checked = v.Guides.Lights;
+        var status = "单击选择网格";
+        if (v.Selection!=null) {
+            var hit = v.Selection;
+            status = hit.Object.Name+"    /    三角形 "+text.FormatInt(hit.FaceIndex);
+            if (hit.Object.Parent()!=null) { status = hit.Object.Parent().Name+"   "+status; }
+        }
+        this.status.SetText(status);
+        var message = v.Message;
+        if (v.MaterialIndex==2 && v.Grid.Program.LastError!="") { message = v.Grid.Program.LastError; }
+        this.notice.SetText(message);
+        this.messages.Visible(message!="");
+    }
+
+    def Events() {
+        var v = this.viewer;
+        try {
+            for (var i=0; i<v.App.Events.Length; i+=1) { this.Host.RouteEvent(v.App.Events[i]); }
+            var keys: Array<string> = ["S","C","A","P","M","D","X","B","K","L","F","R"];
+            for (var i=0; i<keys.Length; i+=1) {
+                if (v.App.WasPressed(keys[i])) { v.Command(keys[i]); }
+            }
+            if (v.App.WasPressed("O")) { this.OpenDialog(); }
+            if (v.App.Clicked && this.Rect!=null) {
+                var r = this.Rect;
+                var x = v.App.PointerX-r.Left;
+                var y = v.App.PointerY-r.Top;
+                if (x>=0 && y>=0 && x<r.Width && y<r.Height) {
+                    v.Pick(x,y,r.Width,r.Height,this.target.Width,this.target.Height);
+                }
+            }
+        } catch (err) { v.Message = err.message; }
+    }
+
+    def Render(output: render.RenderTarget = null) {
+        var v = this.viewer;
+        var ctx = this.Host.Context;
+        var d = ctx.Device;
+        var w = this.Host.SurfaceWidth();
+        var h = this.Host.SurfaceHeight();
+        if (output!=null) { w = output.Width; h = output.Height; }
+        if (this.Host.Minimized || w<64 || h<64) { time.Sleep(0.03); return; }
+        this.SyncLabels();
+        this.Host.Measure(ctx,w,h);
+        this.Host.Arrange(ctx,0,0,w,h);
+        var box = this.Preview.Bounds;
+        this.Rect = null;
+        if (box.Width>0 && box.Height>0) {
+            if (this.target==null || this.target.Width!=box.Width || this.target.Height!=box.Height) {
+                if (this.target!=null) { this.texture.Dispose(); this.target.Dispose(); }
+                this.target = render.RenderTarget.Create(d,box.Width,box.Height);
+                this.texture = this.target.GetColorTexture();
+                this.Preview.SetTexture(this.texture);
+            }
+            var sx = ctx.PixelsPerWindowX;
+            var sy = ctx.PixelsPerWindowY;
+            this.Rect = rk.Viewport(box.Width/sx,box.Height/sy,box.X/sx,box.Y/sy,box.Width,box.Height);
+        }
+        d.BeginFrame();
+        try {
+            if (this.Rect!=null) { v.App.Graphics.Render(v.Scene,v.Camera,this.target); }
+            this.stats.SetText(text.FormatInt(v.Meshes.Length)+" 个网格    "+text.FormatInt(v.App.Graphics.DrawCalls)+" 次绘制");
+            d.BeginPass(output,{Color:[0.065,0.081,0.105,1]});
+            try { this.Host.Render(ctx); }
+            finally { ctx.Canvas.ClearClip(); d.EndPass(); }
+        } finally { d.EndFrame(); }
+    }
+
+    def Dispose() {
+        this.Preview.SetTexture(null);
+        if (this.texture!=null) { this.texture.Dispose(); this.target.Dispose(); }
+        this.Host.Context.Canvas.Dispose();
+    }
+}

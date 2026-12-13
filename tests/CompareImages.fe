@@ -1,0 +1,41 @@
+// Compare decoded RGB channels, never PNG container bytes.
+import os;
+import math;
+import render;
+import stdio;
+
+def main() {
+    var args = os.Args();
+    var a = render.Image.Decode(stdio.IO.ReadAllBytes(args[0]));
+    var b = render.Image.Decode(stdio.IO.ReadAllBytes(args[1]));
+    if (a.Width!=b.Width || a.Height!=b.Height) { throw Error("image size mismatch"); }
+    var diff = render.Image.Create(a.Width,a.Height);
+    diff.Clear(0,0,0,255);
+    var peak = 0;
+    var total = 0;
+    var affected = 0;
+    for (var y=0; y<a.Height; y+=1) {
+        for (var x=0; x<a.Width; x+=1) {
+            var p = a.GetPixel(x,y);
+            var q = b.GetPixel(x,y);
+            var r = math.Abs(p[0]-q[0]);
+            var g = math.Abs(p[1]-q[1]);
+            var blue = math.Abs(p[2]-q[2]);
+            var delta = math.Max(r,math.Max(g,blue));
+            if (delta==0) { continue; }
+            total += r+g+blue;
+            peak = math.Max(peak,delta);
+            if (delta>2) { affected += 1; }
+            diff.SetPixel(x,y,math.Min(255,r*16),math.Min(255,g*16),math.Min(255,blue*16),255);
+        }
+    }
+    diff.SavePng(args[2]);
+    var count = a.Width*a.Height;
+    var mean = total/(count*3);
+    stdio.Console.PrintLine(args[2]);
+    stdio.Console.PrintLine("Max channel error, mean error and fraction of pixels over 2");
+    stdio.Console.PrintLine(peak);
+    stdio.Console.PrintLine(mean);
+    stdio.Console.PrintLine(affected/count);
+    if (mean>0.1 || affected/count>0.001) { throw Error("image regression: "+args[2]); }
+}

@@ -1,0 +1,172 @@
+// A small articulated rig with independent locomotion, wave and additive tilt.
+import rk from "../../src/RenderKit";
+import math;
+import render;
+import os;
+
+def Place(parent: rk.Group, node: rk.Group, x: number, y: number, z: number) {
+    node.Position = math.Vec3.Create(x,y,z);
+    parent.Add(node);
+}
+
+def Keys(angles: Array<number>, tilt = false) {
+    var keys: Array<number> = [];
+    for (var i=0; i<angles.Length; i+=1) {
+        var q = math.Quat.FromEuler(angles[i],0,0);
+        if (tilt) { q = math.Quat.FromEuler(0,0,angles[i]); }
+        keys.Add(q.X); keys.Add(q.Y); keys.Add(q.Z); keys.Add(q.W);
+    }
+    return keys;
+}
+
+def main() {
+    var args = os.Args();
+    var capture = args.Length>=2 && args[0]=="capture";
+    var backend = "d3d11";
+    if (capture && args.Length>2) { backend = args[2]; }
+    var app = rk.Application(960,640,"Mixer    W  Wave    T  Tilt    R  Reverse    P  Pause",backend,capture);
+    try {
+        var scene = rk.Scene();
+        scene.Environment = app.Assets.LoadHdr("shared://environments/Studio.hdr");
+        scene.EnvironmentIntensity = 0.62;
+        scene.Fog = rk.Fog();
+        scene.Fog.Mode = "linear";
+        scene.Fog.Near = 7;
+        scene.Fog.Far = 20;
+        scene.Fog.Color = math.Vec3.Create(0.035,0.064,0.14);
+        scene.Background = [0.035,0.064,0.14,1];
+        var key = rk.DirectionalLight();
+        key.Direction = math.Vec3.Create(-0.5,-1,-0.5);
+        key.Intensity = 3;
+        key.Shadow = rk.Shadow();
+        key.Shadow.Size = 6;
+        scene.Add(key);
+        var shell = rk.StandardMaterial(0.98,0.42,0.075,0.2,0.32);
+        shell.Clearcoat = 0.7;
+        var steel = rk.StandardMaterial(0.11,0.15,0.22,0.6,0.32);
+        var white = rk.StandardMaterial(0.85,0.93,1,0.24,0.38);
+        var eyes = rk.StandardMaterial(0.18,0.95,1);
+        eyes.Emission = 3;
+        var lamp = rk.StandardMaterial(1,0.24,0.04);
+        var body = rk.Group();
+        var chest = rk.Group();
+        var head = rk.Group();
+        var arm = rk.Group();
+        scene.Add(body);
+        Place(body,chest,0,1.06,0);
+        Place(chest,head,0,0.71,0);
+        Place(chest,arm,0.55,0.23,0);
+        var sphere = rk.SphereGeometry(1);
+        var torso = rk.Mesh(sphere,white);
+        torso.Scale = math.Vec3.Create(0.54,0.59,0.42);
+        chest.Add(torso);
+        var helmet = rk.Mesh(sphere,shell);
+        helmet.Scale = math.Vec3.Create(0.69,0.53,0.54);
+        head.Add(helmet);
+        var visor = rk.Mesh(sphere,steel);
+        visor.Scale = math.Vec3.Create(0.59,0.36,0.265);
+        Place(head,visor,0,0,0.34);
+        Place(head,rk.Mesh(rk.CylinderGeometry(0.025,0.25),steel),0,0.6,0);
+        Place(head,rk.Mesh(rk.SphereGeometry(0.083),lamp),0,0.77,0);
+        var track = rk.AnimationClip("Stride");
+        track.Add(body,"translation",[0,1],[0,0,0, 0,0,1.2]);
+        track.AddMarker(0.25,"left");
+        track.AddMarker(0.75,"right");
+        var times: Array<number> = [0,0.25,0.5,0.75,1];
+        for (var side=-1; side<=1; side+=2) {
+            var eye = rk.Mesh(sphere,eyes);
+            eye.Scale = math.Vec3.Create(0.05,0.1,0.04);
+            Place(head,eye,side*0.205,0.015,0.582);
+            Place(head,rk.Mesh(rk.SphereGeometry(0.155),white),side*0.64,0,0);
+            var leg = rk.Group();
+            Place(body,leg,side*0.225,0.68,0);
+            var lift: Array<number> = [];
+            for (var frame=0; frame<=8; frame+=1) {
+                var phase = frame*math.Pi/4;
+                var swing = side*0.48*math.Sin(phase);
+                var contact = 0.51*math.Cos(swing)+0.05*math.Sin(swing);
+                var radius = math.Sqrt(0.0289+0.0495*math.Pow(math.Sin(swing),2));
+                lift.Add(side*0.225);
+                lift.Add(contact+radius+0.1*math.Max(0,-side*math.Cos(phase)));
+                lift.Add(0);
+            }
+            track.Add(leg,"translation",[0,0.125,0.25,0.375,0.5,0.625,0.75,0.875,1],lift);
+            Place(leg,rk.Mesh(rk.CylinderGeometry(0.117,0.46),steel),0,-0.22,0);
+            var boot = rk.Mesh(sphere,shell);
+            boot.Scale = math.Vec3.Create(0.205,0.17,0.28);
+            Place(leg,boot,0,-0.51,0.05);
+            track.Add(leg,"rotation",times,Keys([0,side*0.48,0,-side*0.48,0]));
+            var shoulder = arm;
+            if (side<0) { shoulder = rk.Group(); Place(chest,shoulder,-0.55,0.23,0); }
+            Place(shoulder,rk.Mesh(rk.SphereGeometry(0.17),steel),0,0,0);
+            Place(shoulder,rk.Mesh(rk.CylinderGeometry(0.11,0.43),white),0,-0.25,0);
+            Place(shoulder,rk.Mesh(rk.SphereGeometry(0.195),shell),0,-0.52,0);
+            track.Add(shoulder,"rotation",times,Keys([0,-side*0.4,0,side*0.4,0]));
+        }
+        var gesture = rk.AnimationClip("Gesture");
+        gesture.Add(body,"translation",[0,1],[0,0,0, 0,0,0]);
+        gesture.Add(arm,"rotation",times,Keys([2.18,2.78,2.18,2.78,2.18],true));
+        var wave = rk.SubtreeClip(gesture,chest);
+        var tilt = rk.AnimationClip("Tilt");
+        tilt.Add(head,"rotation",[0,0.5,1],Keys([0.12,-0.12,0.12],true));
+        tilt.Add(torso,"scale",[0,0.5,1],[0.54,0.59,0.42, 0.56,0.62,0.44, 0.54,0.59,0.42]);
+        var mixer = rk.AnimationMixer();
+        var base = mixer.LayerAt();
+        base.Root = body;
+        var overlay = mixer.AddLayer();
+        var extra = mixer.AddLayer();
+        mixer.LayerAt(extra).Additive = true;
+        mixer.Play(track);
+        mixer.Play(wave,true,overlay);
+        mixer.Play(tilt,true,extra);
+
+        var floor = rk.Mesh(rk.PlaneGeometry(60,60),rk.StandardMaterial(0.14,0.23,0.32,0.08,0.65));
+        floor.Rotation = math.Vec3.Create(-math.Pi/2,0,0);
+        scene.Add(floor);
+        var belt = rk.InstancedMesh(rk.BoxGeometry(0.32,0.007,0.044),white,122);
+        scene.Add(belt);
+        for (var i=0; i<=60; i+=1) {
+            var z = (i-40)*0.6;
+            belt.SetMatrixAt(2*i,math.Mat4.Translate(math.Vec3.Create(-1.08,0,z)));
+            belt.SetMatrixAt(2*i+1,math.Mat4.Translate(math.Vec3.Create(1.08,0,z)));
+        }
+        var camera = rk.PerspectiveCamera(32);
+        camera.Position = math.Vec3.Create(2.6,2.45,5.3);
+        camera.Target = math.Vec3.Create(0,1.18,0);
+        var controls = rk.OrbitControls(camera);
+        scene.Post.Add(rk.Bloom(0.17));
+        scene.Post.Add(rk.ToneMapping());
+        scene.Post.Add(rk.FXAA());
+        var waving = true;
+        var distance = 0;
+        while (capture || app.Poll(controls)) {
+            if (app.WasPressed("W")) {
+                waving = !waving;
+                if (waving) { mixer.CrossFade(wave,0.22,true,overlay); }
+                else { mixer.CrossFade(rk.AnimationClip(),0.22,true,overlay); }
+            }
+            if (app.WasPressed("T")) { mixer.LayerAt(extra).Weight = 1-mixer.LayerAt(extra).Weight; }
+            if (app.WasPressed("P")) { mixer.Paused = !mixer.Paused; }
+            if (app.WasPressed("R")) { base.Speed = -base.Speed; }
+            var dt = app.DeltaTime;
+            if (capture) { dt = 0.29; }
+            mixer.Update(dt);
+            distance += base.RootDelta.Z;
+            belt.Position = math.Vec3.Create(0,0,-(distance%0.6));
+            if (!mixer.Paused) { lamp.Emission *= math.Exp(-9*dt); }
+            for (var i=0; i<base.Events.Length; i+=1) {
+                if (base.Events[i].Kind=="marker") { lamp.Emission = 5; }
+            }
+            if (capture) {
+                var target = render.RenderTarget.Create(app.Device,1440,960);
+                app.Device.BeginFrame();
+                try { app.Graphics.Render(scene,camera,target); }
+                finally { app.Device.EndFrame(); }
+                target.ReadImage().SampleRect(0,0,1440,960,960,640).SavePng(args[1]);
+                target.Dispose();
+                break;
+            }
+            app.Render(scene,camera);
+        }
+    } finally { app.Close(); }
+}

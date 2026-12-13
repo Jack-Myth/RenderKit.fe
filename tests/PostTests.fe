@@ -283,7 +283,7 @@ def CheckHistory(app: rk.Application, rt: render.RenderTarget) {
 def main() {
     var backend = "d3d11";
     if (os.Args().Length>0) { backend = os.Args()[0]; }
-    var app = rk.Application(240,160,"Post processing",backend,"src/shaders",true);
+    var app = rk.Application(240,160,"Post processing",backend,true);
     try {
         var target = render.RenderTarget.Create(app.Device,128,128);
         CheckChain(app,target);

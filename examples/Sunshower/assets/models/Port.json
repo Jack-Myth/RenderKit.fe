@@ -1,0 +1,429 @@
+[
+ {
+  "name": "land",
+  "mode": "solid",
+  "start": 0,
+  "vertices": 7149456,
+  "indices": 1276176
+ },
+ {
+  "name": "land",
+  "mode": "section",
+  "start": 8425632,
+  "vertices": 576,
+  "indices": 48
+ },
+ {
+  "name": "land",
+  "mode": "water",
+  "start": 8426256,
+  "vertices": 1198152,
+  "indices": 393216
+ },
+ {
+  "name": "land",
+  "mode": "pools",
+  "start": 10017624,
+  "vertices": 51840,
+  "indices": 2880
+ },
+ {
+  "name": "hill",
+  "mode": "solid",
+  "start": 10072344,
+  "vertices": 1795608,
+  "indices": 294228
+ },
+ {
+  "name": "land",
+  "mode": "glass",
+  "start": 12162180,
+  "vertices": 33408,
+  "indices": 2784
+ },
+ {
+  "name": "land",
+  "mode": "rays",
+  "start": 12198372,
+  "vertices": 864,
+  "indices": 72
+ },
+ {
+  "name": "float0",
+  "mode": "solid",
+  "start": 12199308,
+  "vertices": 20448,
+  "indices": 5112
+ },
+ {
+  "name": "float1",
+  "mode": "solid",
+  "start": 12224868,
+  "vertices": 20448,
+  "indices": 5112
+ },
+ {
+  "name": "float2",
+  "mode": "solid",
+  "start": 12250428,
+  "vertices": 20448,
+  "indices": 5112
+ },
+ {
+  "name": "float3",
+  "mode": "solid",
+  "start": 12275988,
+  "vertices": 20448,
+  "indices": 5112
+ },
+ {
+  "name": "float4",
+  "mode": "solid",
+  "start": 12301548,
+  "vertices": 20448,
+  "indices": 5112
+ },
+ {
+  "name": "boat0",
+  "mode": "solid",
+  "start": 12327108,
+  "vertices": 403200,
+  "indices": 83520
+ },
+ {
+  "name": "boat0",
+  "mode": "foam",
+  "start": 12813828,
+  "vertices": 96768,
+  "indices": 20160
+ },
+ {
+  "name": "boat1",
+  "mode": "solid",
+  "start": 12930756,
+  "vertices": 678960,
+  "indices": 127584
+ },
+ {
+  "name": "boat1",
+  "mode": "glass",
+  "start": 13737300,
+  "vertices": 12096,
+  "indices": 1008
+ },
+ {
+  "name": "boat1",
+  "mode": "rays",
+  "start": 13750404,
+  "vertices": 576,
+  "indices": 48
+ },
+ {
+  "name": "boat1",
+  "mode": "foam",
+  "start": 13751028,
+  "vertices": 96768,
+  "indices": 20160
+ },
+ {
+  "name": "boat2",
+  "mode": "solid",
+  "start": 13867956,
+  "vertices": 680688,
+  "indices": 127728
+ },
+ {
+  "name": "boat2",
+  "mode": "glass",
+  "start": 14676372,
+  "vertices": 12096,
+  "indices": 1008
+ },
+ {
+  "name": "boat2",
+  "mode": "rays",
+  "start": 14689476,
+  "vertices": 576,
+  "indices": 48
+ },
+ {
+  "name": "boat2",
+  "mode": "foam",
+  "start": 14690100,
+  "vertices": 96768,
+  "indices": 20160
+ },
+ {
+  "name": "bird0",
+  "mode": "solid",
+  "start": 14807028,
+  "vertices": 36720,
+  "indices": 8640
+ },
+ {
+  "name": "wing0",
+  "mode": "solid",
+  "start": 14852388,
+  "vertices": 720,
+  "indices": 48
+ },
+ {
+  "name": "wing1",
+  "mode": "solid",
+  "start": 14853156,
+  "vertices": 720,
+  "indices": 48
+ },
+ {
+  "name": "bird1",
+  "mode": "solid",
+  "start": 14853924,
+  "vertices": 36720,
+  "indices": 8640
+ },
+ {
+  "name": "wing2",
+  "mode": "solid",
+  "start": 14899284,
+  "vertices": 720,
+  "indices": 48
+ },
+ {
+  "name": "wing3",
+  "mode": "solid",
+  "start": 14900052,
+  "vertices": 720,
+  "indices": 48
+ },
+ {
+  "name": "bird2",
+  "mode": "solid",
+  "start": 14900820,
+  "vertices": 36720,
+  "indices": 8640
+ },
+ {
+  "name": "wing4",
+  "mode": "solid",
+  "start": 14946180,
+  "vertices": 720,
+  "indices": 48
+ },
+ {
+  "name": "wing5",
+  "mode": "solid",
+  "start": 14946948,
+  "vertices": 720,
+  "indices": 48
+ },
+ {
+  "name": "bird3",
+  "mode": "solid",
+  "start": 14947716,
+  "vertices": 36720,
+  "indices": 8640
+ },
+ {
+  "name": "wing6",
+  "mode": "solid",
+  "start": 14993076,
+  "vertices": 720,
+  "indices": 48
+ },
+ {
+  "name": "wing7",
+  "mode": "solid",
+  "start": 14993844,
+  "vertices": 720,
+  "indices": 48
+ },
+ {
+  "name": "bird4",
+  "mode": "solid",
+  "start": 14994612,
+  "vertices": 36720,
+  "indices": 8640
+ },
+ {
+  "name": "wing8",
+  "mode": "solid",
+  "start": 15039972,
+  "vertices": 720,
+  "indices": 48
+ },
+ {
+  "name": "wing9",
+  "mode": "solid",
+  "start": 15040740,
+  "vertices": 720,
+  "indices": 48
+ },
+ {
+  "name": "bird5",
+  "mode": "solid",
+  "start": 15041508,
+  "vertices": 36720,
+  "indices": 8640
+ },
+ {
+  "name": "wing10",
+  "mode": "solid",
+  "start": 15086868,
+  "vertices": 720,
+  "indices": 48
+ },
+ {
+  "name": "wing11",
+  "mode": "solid",
+  "start": 15087636,
+  "vertices": 720,
+  "indices": 48
+ },
+ {
+  "name": "cat",
+  "mode": "solid",
+  "start": 15088404,
+  "vertices": 13104,
+  "indices": 3312
+ },
+ {
+  "name": "paw0",
+  "mode": "solid",
+  "start": 15104820,
+  "vertices": 8064,
+  "indices": 1728
+ },
+ {
+  "name": "paw1",
+  "mode": "solid",
+  "start": 15114612,
+  "vertices": 8064,
+  "indices": 1728
+ },
+ {
+  "name": "paw2",
+  "mode": "solid",
+  "start": 15124404,
+  "vertices": 8064,
+  "indices": 1728
+ },
+ {
+  "name": "paw3",
+  "mode": "solid",
+  "start": 15134196,
+  "vertices": 8064,
+  "indices": 1728
+ },
+ {
+  "name": "face",
+  "mode": "solid",
+  "start": 15143988,
+  "vertices": 89208,
+  "indices": 20184
+ },
+ {
+  "name": "school0",
+  "mode": "solid",
+  "start": 15253380,
+  "vertices": 56952,
+  "indices": 13860
+ },
+ {
+  "name": "school1",
+  "mode": "solid",
+  "start": 15324192,
+  "vertices": 56952,
+  "indices": 13860
+ },
+ {
+  "name": "school2",
+  "mode": "solid",
+  "start": 15395004,
+  "vertices": 56952,
+  "indices": 13860
+ },
+ {
+  "name": "far",
+  "mode": "solid",
+  "start": 15465816,
+  "vertices": 66960,
+  "indices": 7104
+ },
+ {
+  "name": "land",
+  "mode": "rain",
+  "start": 15539880,
+  "vertices": 600192,
+  "indices": 50016
+ },
+ {
+  "name": "boat0",
+  "mode": "rain",
+  "start": 16190088,
+  "vertices": 288,
+  "indices": 24
+ },
+ {
+  "name": "boat1",
+  "mode": "rain",
+  "start": 16190400,
+  "vertices": 288,
+  "indices": 24
+ },
+ {
+  "name": "boat2",
+  "mode": "rain",
+  "start": 16190712,
+  "vertices": 288,
+  "indices": 24
+ },
+ {
+  "name": "land",
+  "mode": "rainbow",
+  "start": 16191024,
+  "vertices": 92160,
+  "indices": 7680
+ },
+ {
+  "name": "land",
+  "mode": "foam",
+  "start": 16290864,
+  "vertices": 266112,
+  "indices": 55440
+ },
+ {
+  "name": "line0",
+  "mode": "solid",
+  "start": 16612416,
+  "vertices": 7344,
+  "indices": 1920
+ },
+ {
+  "name": "line1",
+  "mode": "solid",
+  "start": 16621680,
+  "vertices": 7344,
+  "indices": 1920
+ },
+ {
+  "name": "line2",
+  "mode": "solid",
+  "start": 16630944,
+  "vertices": 7344,
+  "indices": 1920
+ },
+ {
+  "name": "inside",
+  "mode": "pools",
+  "start": 16640208,
+  "vertices": 8640,
+  "indices": 2208
+ },
+ {
+  "name": "land",
+  "mode": "sky",
+  "start": 16651056,
+  "vertices": 73800,
+  "indices": 23040
+ }
+]

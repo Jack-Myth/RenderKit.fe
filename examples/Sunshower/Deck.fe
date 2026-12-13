@@ -1,0 +1,132 @@
+import rk from "../../src/RenderKit";
+import pick from "../../src/core/Picking";
+import movie from "./Film";
+import ui from "../../vendor/FeatherWidget/fw/ui";
+import fw from "../../vendor/FeatherWidget/fw/app";
+import core from "../../vendor/FeatherWidget/fw/core";
+import controls from "../../vendor/FeatherWidget/fw/controls";
+import render;
+import text;
+import math;
+import time;
+
+// FeatherWidget renders only when the viewer opens the transport.
+export class Deck {
+    var Host: fw.UiWindow;
+    var Preview: controls.ImageView;
+    var Rect: pick.Viewport;
+    var Bar: controls.Slider;
+    private var app: rk.Application;
+    private var film: movie.Film;
+    private var target: render.RenderTarget;
+    private var texture: render.Texture;
+    private var title: controls.Label;
+    private var clock: controls.Label;
+    private var play: controls.Button;
+    private var orbit: controls.Button;
+
+    private def Button(key: string, label: string) {
+        var f = this.film;
+        return ui.Button(label,@[f,key](): void { f.Command(key); });
+    }
+
+    def Deck(app: rk.Application,f: movie.Film) {
+        this.app = app;
+        this.film = f;
+        var theme = ui.DarkTheme();
+        theme.Background = core.Color(0.043,0.139,0.176);
+        theme.Accent = core.Color(0.46,0.946,0.854);
+        theme.Surface = core.Color(0.096,0.231,0.282);
+        theme.FontSize = 16;
+        var host = ui.Window();
+        this.Host = host;
+        host.OsWindow = app.Window;
+        host.IsPrimary = true;
+        host.Context = core.UiContext(app.Window,app.Device,render.Canvas2D.Create(app.Device),fw.App.LoadDefaultFont(""),theme);
+        host.SyncMetrics(app.Window.GetMetrics());
+        this.Preview = ui.ImageView().ScaleMode(controls.ImageScale.Stretch);
+        this.title = ui.Label("").Color(theme.Accent);
+        this.clock = ui.Label("");
+        this.play = this.Button("Space","");
+        this.orbit = this.Button("F","");
+        this.Bar = ui.Slider(0,60,0).OnChange(@[f](t: number): void { f.Seek(t); });
+        var footer = ui.HStack([this.title.Width(134),this.Button("Left","上一镜"),this.play.Width(78),
+            this.Button("Right","下一镜"),this.Bar.Flex(),this.clock.Width(83),this.orbit.Width(126),
+            this.Button("H","隐藏  H")]).Gap(12).CrossAlign(core.Align.Center).PaddingXY(19,10);
+        host.SetContent(ui.VStack([this.Preview.Flex(),ui.Divider(),footer]));
+    }
+
+    def Poll() {
+        var f = this.film;
+        var running = true;
+        if (f.Free && f.Visible) { running = this.app.Poll(f.Orbit,this.Rect); }
+        else if (f.Free) { running = this.app.Poll(f.Orbit); }
+        else { running = this.app.Poll(); }
+        if (!running) { return false; }
+        if (f.Visible) {
+            for (var i=0; i<this.app.Events.Length; i+=1) { this.Host.RouteEvent(this.app.Events[i]); }
+        }
+        var keys: Array<string> = ["H","Space","F","Home","Left","Right"];
+        for (var i=0; i<keys.Length; i+=1) {
+            if (this.app.WasPressed(keys[i])) { f.Command(keys[i]); }
+        }
+        if (f.Playing && (!f.Visible || !this.Bar.Dragging)) {
+            var t = f.Time+math.Min(0.15,this.app.DeltaTime);
+            if (t>=60) { t -= 60; f.Cycle+=1; }
+            f.Seek(t);
+        }
+        f.Frame();
+        return true;
+    }
+
+    def Render(output: render.RenderTarget = null) {
+        var f = this.film;
+        if (!f.Visible) { this.app.Render(f.Scene,f.Camera); return; }
+        var host = this.Host;
+        host.SyncMetrics(this.app.Window.GetMetrics());
+        var ctx = host.Context;
+        var d = ctx.Device;
+        var w = host.SurfaceWidth();
+        var h = host.SurfaceHeight();
+        if (output!=null) { w = output.Width; h = output.Height; }
+        if (host.Minimized || w<64 || h<96) { time.Sleep(0.03); return; }
+        if (!this.Bar.Dragging) { this.Bar.CurrentValue = f.Time; }
+        this.title.SetText(text.FormatInt(f.Shot+1)+"   "+movie.Titles[f.Shot]);
+        this.clock.SetText(text.FormatInt(math.Floor(f.Time))+" / 60 s");
+        if (f.Playing) { this.play.SetText("暂停"); } else { this.play.SetText("播放"); }
+        if (f.Free) { this.orbit.SetText("返回运镜  F"); } else { this.orbit.SetText("自由镜头  F"); }
+        host.Measure(ctx,w,h);
+        host.Arrange(ctx,0,0,w,h);
+        var box = this.Preview.Bounds;
+        if (box.Width<=0 || box.Height<=0) { return; }
+        if (this.target==null || this.target.Width!=box.Width || this.target.Height!=box.Height) {
+            this.Release();
+            this.target = render.RenderTarget.Create(d,box.Width,box.Height);
+            this.texture = this.target.GetColorTexture();
+            this.Preview.SetTexture(this.texture);
+        }
+        var sx = ctx.PixelsPerWindowX;
+        var sy = ctx.PixelsPerWindowY;
+        this.Rect = rk.Viewport(box.Width/sx,box.Height/sy,box.X/sx,box.Y/sy,box.Width,box.Height);
+        d.BeginFrame();
+        try {
+            this.app.Graphics.Render(f.Scene,f.Camera,this.target);
+            d.BeginPass(output,{Color:[0.043,0.139,0.176,1]});
+            try { host.Render(ctx); }
+            finally { ctx.Canvas.ClearClip(); d.EndPass(); }
+        } finally { d.EndFrame(); }
+    }
+
+    private def Release() {
+        if (this.texture!=null) {
+            this.Preview.SetTexture(null);
+            this.texture.Dispose();
+            this.target.Dispose();
+        }
+    }
+
+    def Dispose() {
+        this.Release();
+        this.Host.Context.Canvas.Dispose();
+    }
+}
