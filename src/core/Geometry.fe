@@ -15,6 +15,8 @@ export def Layout(skin = false) {
     if (skin) {
         attrs.Add({Semantic:"Indices",Type:"Float",Count:4});
         attrs.Add({Semantic:"Weight",Type:"Float",Count:4});
+        attrs.Add({Semantic:"TexCoord6",Type:"Float",Count:4});
+        attrs.Add({Semantic:"TexCoord7",Type:"Float",Count:4});
     }
     return render.VertexLayout.Create(attrs);
 }
@@ -83,13 +85,18 @@ export class Geometry {
         return this.texture;
     }
 
-    def Bind(device: render.Device, first = 0, count = -1) {
+    def Upload(device: render.Device) {
         if (this.vb == null || this.vb.IsDisposed()) {
             this.vb = render.VertexBuffer.Create(device,this.Format,this.Vertices);
         }
         if (this.ib == null || this.ib.IsDisposed()) {
             this.ib = render.IndexBuffer.Create(device,this.Indices,this.Wide);
         }
+        if (this.MorphCount>0) { this.Targets(device); }
+    }
+
+    def Bind(device: render.Device, first = 0, count = -1) {
+        this.Upload(device);
         device.SetVertexBuffer(this.vb);
         device.SetIndexBuffer(this.ib,first,count);
     }
@@ -103,7 +110,7 @@ export class Geometry {
 
 export def FromMesh(mesh: render.Mesh) {
     var layout = Layout(mesh.RequiredJoints>0);
-    var g = Geometry(layout,mesh.PackVertices(layout),mesh.GetIndices(),mesh.Is32BitIndex);
+    var g = Geometry(layout,mesh.PackVertices(layout,mesh.RequiredJoints>0),mesh.GetIndices(),mesh.Is32BitIndex);
     g.RequiredJoints = mesh.RequiredJoints;
     g.MorphCount = mesh.MorphCount;
     if (g.MorphCount > 32) { throw Error("RenderKit supports up to 32 morph targets per mesh"); }

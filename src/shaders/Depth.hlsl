@@ -11,7 +11,7 @@ float4 main(float4 pos:SV_POSITION,float4 uv:TEXCOORD0,float3 normal:TEXCOORD1,
 #ifdef RK_INSTANCE
     if (orientation<0) front = !front;
 #endif
-    float a = baseMap.Sample(s_rkMap,mapUV(uv,1)).a*color.a*u_rkColor.a;
+    float a = baseMap.Sample(s_rkMap,mapUV(uv,0)).a*color.a*u_rkColor.a;
     coverage(a,front);
     return 0;
 }

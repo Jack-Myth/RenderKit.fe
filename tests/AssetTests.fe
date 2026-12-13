@@ -1,0 +1,128 @@
+import rk from "../src/RenderKit";
+import render;
+import os;
+import stdio;
+import json;
+import math;
+
+def Check(ok: bool, label: string) {
+    if (!ok) { throw Error(label); }
+}
+
+def Geometry() {
+    var plain = render.GltfDocument.Load("tests/Raw.glb");
+    var packed = render.GltfDocument.Load("tests/Meshopt.glb");
+    for (var i=0; i<4; i+=1) {
+        var a = plain.GetAccessor(i);
+        var b = packed.GetAccessor(i);
+        Check(a.Length==b.Length,"meshopt accessor length");
+        for (var j=0; j<a.Length; j+=1) {
+            Check(a[j]==b[j],"meshopt attribute or index mismatch");
+        }
+    }
+    Check(packed.GetMesh(0).IndexCount==36,"meshopt triangles");
+    if (os.GetEnv("FEATHER_RENDER_CODECS")=="") {
+        var failed = false;
+        try { render.GltfDocument.Load("tests/Cube.glb"); }
+        catch (err) { failed = err.message.Contains("Draco decoder unavailable"); }
+        Check(failed,"missing Draco diagnostic");
+        return;
+    }
+    var draco = render.GltfDocument.Load("tests/Cube.glb");
+    var cube = draco.GetMesh(0);
+    Check(cube.VertexCount==24 && cube.IndexCount==36,"Draco dimensions");
+    var p = draco.GetAccessor(0);
+    for (var i=0; i<p.Length; i+=1) { Check(math.Abs(math.Abs(p[i])-1)<0.001,"Draco cube positions"); }
+}
+
+var progress: Array<number> = [];
+def Update(value: number): void { progress.Add(value); }
+
+def AsyncLoad(device: render.Device) {
+    var request = rk.LoadGltfAsync(device,"tests/Pair.gltf");
+    request.OnProgress.Add(Update);
+    var steps = 0;
+    while (!request.Poll()) {
+        steps += 1;
+        Check(steps<100000,"async timeout");
+    }
+    Check(request.Done && request.Progress==1 && request.Result.Name=="Pair","completed load");
+    Check(steps>0 && progress.Length>=4,"separate mesh and texture uploads");
+    for (var i=1; i<progress.Length; i+=1) { Check(progress[i]>progress[i-1],"monotonic progress"); }
+    var mesh = request.Result.Child(0).Child(0).Child(0) as rk.Mesh;
+    Check((mesh.Surface as rk.StandardMaterial).EmissiveMap.Width==1,"async image upload");
+    request.Result.Dispose();
+    var cancelled = rk.LoadGltfAsync(device,"tests/Pair.gltf");
+    cancelled.Cancel();
+    Check(cancelled.Poll() && cancelled.Cancelled && cancelled.Result==null,"cancel before load");
+    var partial = rk.LoadGltfAsync(device,"tests/Pair.gltf");
+    while (partial.Progress<=0.5 && !partial.Done) { partial.Poll(); }
+    partial.Cancel();
+    Check(partial.Cancelled && partial.Result==null,"cancel after partial upload");
+    var broken = rk.LoadGltfAsync(device,"tests/missing.glb");
+    var failed = false;
+    try { while (!broken.Poll()) {} }
+    catch (err) { failed = err.message.Contains("asset"); }
+    Check(failed && broken.Done,"async I/O error");
+}
+
+def Texture(app: rk.Application, gpu: bool) {
+    var d = app.Device;
+    if (os.GetEnv("FEATHER_RENDER_CODECS")=="") {
+        var missing = false;
+        try { render.Texture.LoadKtx2(d,"tests/ETC1S.ktx2"); }
+        catch (err) { missing = err.message.Contains("KTX2 decoder unavailable"); }
+        Check(missing,"missing libktx diagnostic");
+        return;
+    }
+    var invalid = false;
+    try { render.Texture.LoadKtx2(d,"tests/Raw.glb"); }
+    catch (err) { invalid = err.message.Contains("KTX2 header"); }
+    Check(invalid,"invalid KTX2 header");
+    var first = render.Texture.LoadKtx2(d,"tests/UASTC.ktx2");
+    Check(first.MipCount==1 && (first.Format=="BC7" || first.Format=="RGBA8"),"UASTC device format");
+    stdio.Console.PrintLine("KTX2 "+first.Format);
+    first.Dispose();
+    var root = render.GltfDocument.Load("tests/Pair.gltf").GetRoot() as object;
+    root.images = [{uri:"ETC1S.ktx2",mimeType:"image/ktx2"}];
+    root.textures = [{extensions:{KHR_texture_basisu:{source:0}}}];
+    root.extensionsRequired = ["KHR_texture_basisu"];
+    var model = rk.ImportGltf(d,render.GltfDocument.Parse(json.Stringify(root),"tests"));
+    var part = model.Child(0).Child(0).Child(0) as rk.Mesh;
+    Check((part.Surface as rk.StandardMaterial).EmissiveMap.Width==8,"glTF Basis texture");
+    model.Dispose();
+    var texture = render.Texture.LoadKtx2(d,"tests/Mips.ktx2");
+    Check(texture.Width==8 && texture.Height==8 && texture.MipCount==4,"complete Basis mip chain");
+    if (gpu) {
+        var scene = rk.Scene();
+        var mat = rk.Material();
+        mat.Unlit = true;
+        mat.Map = texture;
+        scene.Add(rk.Mesh(rk.PlaneGeometry(2,2),mat));
+        var camera = rk.OrthographicCamera(2);
+        var target = render.RenderTarget.Create(d,64,64);
+        for (var i=0; i<4; i+=1) {
+            var scale = 8*math.Pow(2,i);
+            mat.SetUV(0,0,0,0,0,scale,scale);
+            d.BeginFrame();
+            try { app.Graphics.Render(scene,camera,target); }
+            finally { d.EndFrame(); }
+            var pixel = target.ReadImage().GetPixel(32,32);
+            Check(math.Abs(pixel[0]-(200-60*i))<18 && math.Abs(pixel[1]-(30+60*i))<18,"Basis mip order");
+        }
+        target.Dispose();
+    }
+    texture.Dispose();
+}
+
+def main() {
+    var backend = "d3d11";
+    if (os.Args().Length>0) { backend = os.Args()[0]; }
+    Geometry();
+    var app = rk.Application(128,128,"Assets",backend,"src/shaders",true);
+    try {
+        AsyncLoad(app.Device);
+        Texture(app,backend!="noop");
+    } finally { app.Close(); }
+    stdio.Console.PrintLine("Asset tests passed ("+backend+")");
+}

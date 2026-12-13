@@ -23,8 +23,23 @@ export def Vector(o: object, key: string, fallback: math.Vec3) {
     return math.Vec3.Create(v[0] as number,v[1] as number,v[2] as number);
 }
 
+export def SetUV(rows: Array<number>, slot: number, uv: number, x: number, y: number, angle: number, sx: number, sy: number) {
+    if (uv!=0 && uv!=1) { throw Error("unsupported glTF UV set"); }
+    if (slot<0 || slot>=5 || slot!=math.Floor(slot)) { throw Error("invalid texture slot"); }
+    var i = slot*8;
+    var c = math.Cos(angle);
+    var s = math.Sin(angle);
+    rows[i] = c*sx; rows[i+1] = -s*sy; rows[i+2] = x; rows[i+3] = uv;
+    rows[i+4] = s*sx; rows[i+5] = c*sy; rows[i+6] = y;
+    rows[i+7] = 0;
+    if (uv!=0 || angle!=0 || sx<=0 || sy<=0) { rows[i+7] = 1; }
+}
+
 def Supported(name: string) {
-    return name == "KHR_lights_punctual" || name == "KHR_materials_unlit" || name == "KHR_materials_emissive_strength";
+    return name == "KHR_lights_punctual" || name == "KHR_materials_unlit" || name == "KHR_materials_emissive_strength"
+        || name == "KHR_texture_transform" || name == "KHR_texture_basisu" || name == "KHR_draco_mesh_compression"
+        || name == "EXT_meshopt_compression" || name == "KHR_meshopt_compression" || name == "KHR_materials_clearcoat"
+        || name == "KHR_materials_transmission" || name == "KHR_materials_ior" || name == "KHR_materials_volume";
 }
 
 def Wrap(code: number) {
@@ -156,28 +171,48 @@ export class Assets {
         return this.shapes[index];
     }
 
-    def TexCoord(owner: object, key: string) {
-        var uv = Number(Object(owner,key),"texCoord");
-        if (uv != 0 && uv != 1) { throw Error("unsupported glTF UV set for "+key); }
-        return uv;
+    def Transform(owner: object, key: string, rows: Array<number>, slot: number) {
+        var info = Object(owner,key);
+        var t = Object(Object(info,"extensions"),"KHR_texture_transform");
+        var uv = Number(t,"texCoord",Number(info,"texCoord"));
+        var scale = List(t,"scale");
+        var offset = List(t,"offset");
+        var sx = 1;
+        var sy = 1;
+        var x = 0;
+        var y = 0;
+        if (scale.Length==2) { sx = scale[0] as number; sy = scale[1] as number; }
+        else if (scale.Length!=0) { throw Error("invalid texture scale"); }
+        if (offset.Length==2) { x = offset[0] as number; y = offset[1] as number; }
+        else if (offset.Length!=0) { throw Error("invalid texture offset"); }
+        SetUV(rows,slot,uv,x,y,Number(t,"rotation"),sx,sy);
     }
 
     def Texture(owner: object, key: string): render.Texture {
         var info = Object(owner,key);
         var i = Number(info,"index",-1);
         if (i == -1) { return null; }
-        if (!(json.GetOrDefault(info,"extensions") is null)) { this.Warn("Texture extensions are ignored."); }
+        return this.UploadTexture(i);
+    }
+
+    def UploadTexture(i: number) {
         if (this.textures[i] == null) {
             var ref = List(this.Root,"textures")[i] as object;
-            var source = ref.source as number;
+            var basis = Object(Object(ref,"extensions"),"KHR_texture_basisu");
+            var compressed = Number(basis,"source",-1);
+            var source = Number(ref,"source",-1);
+            if (compressed>=0) { source = compressed; }
             var sampler = object();
             var s = Number(ref,"sampler",-1);
             if (s != -1) { sampler = List(this.Root,"samplers")[s] as object; }
             var min = Number(sampler,"minFilter",9729);
             var config = {WrapU:Wrap(Number(sampler,"wrapS",10497)),WrapV:Wrap(Number(sampler,"wrapT",10497)),
                           MinFilter:Filter(min),MagFilter:Filter(Number(sampler,"magFilter",9729)),Mipmaps:min>=9984};
-            var image = render.Image.Decode(this.document.GetImageBytes(source));
-            this.textures[i] = render.Texture.CreateFromImage(this.device,image,config);
+            if (compressed>=0 || Text(List(this.Root,"images")[source] as object,"mimeType")=="image/ktx2") {
+                this.textures[i] = render.Texture.DecodeKtx2(this.device,this.document.GetImageBytes(source),config);
+            } else {
+                this.textures[i] = render.Texture.CreateFromImage(this.device,this.document.GetImage(source),config);
+            }
         }
         return this.textures[i];
     }

@@ -1,0 +1,107 @@
+import rk from "../src/RenderKit";
+import render;
+import math;
+import os;
+import stdio;
+
+def Place(scene: rk.Scene, model: rk.Mesh, x: number, y: number, z: number) {
+    model.Position = math.Vec3.Create(x,y,z);
+    scene.Add(model);
+}
+
+def Display(scene: rk.Scene, d: render.Device, samples: Array<rk.StandardMaterial>) {
+    var backdrop = stdio.IO.ReadAllText("examples/Gallery.hlsl");
+    var wall = rk.FragmentMaterial(d,backdrop);
+    var floor = rk.FragmentMaterial(d,"#define FLOOR 1\n"+backdrop);
+    Place(scene,rk.Mesh(rk.PlaneGeometry(60,30),wall),0,3,-2.7);
+    var ground = rk.Mesh(rk.PlaneGeometry(50,50),floor);
+    ground.Rotation = math.Vec3.Create(-math.Pi/2,0,0);
+    scene.Add(ground);
+    var trim = rk.StandardMaterial(0.85,0.72,0.57,1,0.24);
+    var base = rk.StandardMaterial(0.18,0.22,0.27,0.78,0.32);
+    var top = rk.StandardMaterial(0.23,0.25,0.3,0.48,0.42);
+    var contact = render.Image.Create(64,64);
+    for (var y=0; y<64; y+=1) {
+        for (var x=0; x<64; x+=1) {
+            var dx = (x-31.5)/32;
+            var dy = (y-31.5)/32;
+            var ao = 1-math.Exp(-2.6*(dx*dx+dy*dy));
+            contact.SetPixel(x,y,math.Round(ao*255),255,255,255);
+        }
+    }
+    top.OrmMap = render.Texture.CreateFromImage(d,contact);
+    top.Roughness = 0.73;
+    top.Metalness = 0.8;
+    var form = rk.SphereGeometry(0.83,128,80);
+    var disk = rk.CylinderGeometry(0.94,0.19,120);
+    var ring = rk.CylinderGeometry(0.949,0.025,120);
+    var pad = rk.CylinderGeometry(0.56,0.042,120);
+    for (var i=0; i<4; i+=1) {
+        var x = 2.04*(i-1.5);
+        var m = rk.StandardMaterial(0.87,0.12,0.044,0.84,0.46);
+        if (i==1) { m.Clearcoat = 1; m.ClearcoatRoughness = 0.085; }
+        if (i>=2) {
+            m = rk.StandardMaterial(1,1,1,0,0.065);
+            m.Transmission = 1;
+            m.IOR = 1.52;
+            m.AttenuationColor = math.Vec3.Create(0.055,0.51,0.68);
+            m.AttenuationDistance = 1;
+            m.Thickness = 0.24;
+            if (i==3) { m.Thickness = 1.42; }
+        }
+        samples.Add(m);
+        Place(scene,rk.Mesh(disk,base),x,0.095,0);
+        Place(scene,rk.Mesh(ring,trim),x,0.147,0);
+        Place(scene,rk.Mesh(pad,top),x,0.21,0);
+        Place(scene,rk.Mesh(form,m),x,1.061,0);
+    }
+}
+
+def main() {
+    var args = os.Args();
+    var capture = args.Length>0 && args[0]=="capture";
+    if (capture && args.Length<2) { throw Error("capture requires an output path"); }
+    var backend = "d3d11";
+    if (capture && args.Length>2) { backend = args[2]; }
+    var app = rk.Application(1280,560,"RenderKit   /   Materials     C  Clearcoat     G  Glass     R  Rotate light",backend,"src/shaders",capture);
+    try {
+        var scene = rk.Scene();
+        var samples: Array<rk.StandardMaterial> = [];
+        Display(scene,app.Device,samples);
+        var camera = rk.PerspectiveCamera(24);
+        camera.Position = math.Vec3.Create(0,2.52,9.58);
+        camera.Target = math.Vec3.Create(0,0.99,0);
+        var controls = rk.OrbitControls(camera);
+        scene.Environment = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
+        scene.BackgroundMap = scene.Environment;
+        scene.EnvironmentRotation = -0.58;
+        scene.EnvironmentIntensity = 1.28;
+        var sun = rk.DirectionalLight();
+        sun.Intensity = 2.5;
+        sun.Direction = math.Vec3.Create(0.6,-0.8,-0.65);
+        scene.Add(sun);
+        scene.Post.Add(rk.Bloom(0.16,1.6));
+        scene.Post.Add(rk.ToneMapping());
+        scene.Post.Add(rk.FXAA());
+        var spin = false;
+        while (capture || app.Poll(controls)) {
+            if (app.WasPressed("C")) { samples[1].Clearcoat = 1-samples[1].Clearcoat; }
+            if (app.WasPressed("G")) {
+                samples[2].Transmission = 1-samples[2].Transmission;
+                samples[3].Transmission = samples[2].Transmission;
+            }
+            if (app.WasPressed("R")) { spin = !spin; }
+            if (spin) { scene.EnvironmentRotation += app.DeltaTime*0.35; }
+            if (capture) {
+                var target = render.RenderTarget.Create(app.Device,2560,1120);
+                app.Device.BeginFrame();
+                try { app.Graphics.Render(scene,camera,target); }
+                finally { app.Device.EndFrame(); }
+                target.ReadImage().SampleRect(0,0,2560,1120,1280,560).SavePng(args[1]);
+                target.Dispose();
+                break;
+            }
+            app.Render(scene,camera);
+        }
+    } finally { app.Close(); }
+}

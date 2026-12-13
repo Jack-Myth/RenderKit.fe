@@ -11,7 +11,7 @@ float4 main(float4 pos:SV_POSITION, float4 uv:TEXCOORD0, float3 normal:TEXCOORD1
 #ifdef RK_INSTANCE
     if (orientation<0) front = !front;
 #endif
-    float4 texel = baseMap.Sample(s_rkMap,mapUV(uv,1));
+    float4 texel = baseMap.Sample(s_rkMap,mapUV(uv,0));
     float alpha = coverage(texel.a*color.a*u_rkColor.a,front);
     float3 base = baseColor(texel.rgb,u_rkColor.rgb,color.rgb);
     float3 result = base;
@@ -33,5 +33,5 @@ float4 main(float4 pos:SV_POSITION, float4 uv:TEXCOORD0, float3 normal:TEXCOORD1
         if (u_rkLights.y>0) return float4(shadowDebug(world,n,u_rkFlags.z),alpha);
     }
     result += base * u_rkSurface.y;
-    return float4(u_rkScene.x > 0 ? result : pow(saturate(result),1/2.2),alpha);
+    return float4(u_rkScene.x > 0 ? result : displayRGB(result),alpha);
 }

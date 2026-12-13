@@ -1,3 +1,4 @@
+import geo from "../src/core/Geometry";
 import rk from "../src/RenderKit";
 import math;
 import render;
@@ -24,7 +25,31 @@ def CheckInvalid(d: render.Device, doc: render.GltfDocument) {
     rejected = false;
     try { render.GltfDocument.Parse(json.Stringify(root)).GetMesh(0); }
     catch (err) { rejected = err.message.Contains("influences"); }
-    Check(rejected,"unsupported influence count");
+    Check(rejected,"orphan second joint stream");
+    var buffers = root.buffers as Array;
+    var views = root.bufferViews as Array;
+    var accessors = root.accessors as Array;
+    var bufferIndex = buffers.Length;
+    var base = accessors.Length;
+    buffers.Add({byteLength:48,uri:"data:application/octet-stream;base64,AAECAwABAgMAAQIDAAECAwQFBgcEBQYHBAUGBwQFBgcgICAgICAgICAgICAgICAg"});
+    for (var i=0; i<3; i+=1) {
+        accessors.Add({bufferView:views.Length,componentType:5121,count:4,type:"VEC4",normalized:i==2});
+        views.Add({buffer:bufferIndex,byteOffset:i*16,byteLength:16});
+    }
+    attrs.JOINTS_0 = base;
+    attrs.JOINTS_1 = base+1;
+    attrs.WEIGHTS_0 = base+2;
+    attrs.WEIGHTS_1 = base+2;
+    var eight = render.GltfDocument.Parse(json.Stringify(root)).GetMesh(0);
+    Check(eight.RequiredJoints==8,"joint range includes second stream");
+    var geometry = geo.FromMesh(eight);
+    var vertex = stdio.IO.ByteBufferView.New(geometry.Vertices);
+    for (var j=0; j<8; j+=1) {
+        var offset = 72+math.Floor(j/4)*32+(j%4)*4;
+        Check(vertex.GetFloat32(offset)==j && math.Abs(vertex.GetFloat32(offset+16)-0.125)<0.00001,
+              "normalize eight weights together");
+    }
+    geometry.Dispose();
 }
 
 def CheckClips(model: rk.GltfModel) {
@@ -52,7 +77,14 @@ def main() {
         var cpu = doc.GetMesh(0);
         Check(cpu.RequiredJoints == 2 && cpu.MorphCount == 2,"skin and morph streams");
         Check(cpu.HasAttribute("TexCoord1") && cpu.HasAttribute("Tangent"),"extended vertex layout");
-        var model = rk.ImportGltf(app.Device,doc);
+        // Duplicate each joint stream. Normalization halves each contribution, leaving
+        // the same animated silhouette only if both sets reach the color and depth passes.
+        var root = doc.GetRoot() as object;
+        var source = (root.meshes as Array)[0] as object;
+        var attributes = ((source.primitives as Array)[0] as object).attributes as object;
+        attributes.JOINTS_1 = attributes.JOINTS_0;
+        attributes.WEIGHTS_1 = attributes.WEIGHTS_0;
+        var model = rk.ImportGltf(app.Device,render.GltfDocument.Parse(json.Stringify(root)));
         CheckClips(model);
         var panel = model.Child(0);
         var part = panel.Child(0) as rk.Mesh;

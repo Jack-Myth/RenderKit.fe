@@ -4,6 +4,8 @@
 
 [后续开发清单与验收条件](TODO.md)
 
+[车漆、玻璃和环境](#车漆玻璃和环境) · [压缩资源和异步加载](#压缩资源和异步加载)
+
 ![Valley 实例绘制](valley.png)
 
 ![Night Harbor 渲染结果](night.png)
@@ -29,9 +31,9 @@
 
 ## 运行
 
-Windows 上双击 `Valley.cmd` 查看实例山谷，双击 `Night.cmd` 查看夜港，双击 `Koi.cmd` 查看锦鲤，双击 `Harbor.cmd` 打开灯塔小岛，双击 `Studio.cmd` 启动材质展示，或双击 `Run.cmd` 启动 Orbit。左键拖动旋转视角，右键拖动平移，滚轮缩放，Esc 退出。启动器优先用环境变量 `FEATHER_EXE` 指向的可执行文件，其次使用相邻 ProjectFeather 的 `build/arch-test/feather.exe`，最后尝试 PATH 中的 `feather.exe`。
+Windows 上双击 `Materials.cmd` 对比车漆与玻璃，双击 `Valley.cmd` 查看实例山谷，双击 `Night.cmd` 查看夜港，双击 `Koi.cmd` 查看锦鲤，双击 `Harbor.cmd` 打开灯塔小岛，双击 `Studio.cmd` 启动材质展示，或双击 `Run.cmd` 启动 Orbit。左键拖动旋转视角，右键拖动平移，滚轮缩放，Esc 退出。启动器优先用环境变量 `FEATHER_EXE` 指向的可执行文件，其次使用相邻 ProjectFeather 的 `build/arch-test/feather.exe`，最后尝试 PATH 中的 `feather.exe`。
 
-需要支持 `object` 字段和构造调用初始化、包含 `render.Mesh.PackVertices`、`render.GltfDocument.GetAccessor`、`json.GetOrDefault`、`Device.SetTransform`、`window.Create` 的 `Hidden` 选项、`Device.GetCapabilities`、`Device.GetStats`、`Device.DrawInstanced` 及实例语义支持、`Shader.CreateHlsl`、`RenderTarget.ReadImage`、`RenderTarget.CreateDepth`、`Texture.CreateCube`、`RenderTarget.CreateCubeFace`、`Texture.LoadHdr` 和 `Texture.DecodeHdr` 的新版 Feather。请保持 feather.exe、modules 中的原生模块和声明来自同一次构建。以下 PowerShell 命令以 RenderKit.fe 仓库为工作目录。
+需要支持 `object` 字段和构造调用初始化、包含 `render.Mesh.PackVertices`、`render.GltfDocument.GetAccessor`、`GetImage`、`LoadAsync`、`render.Texture.DecodeKtx2`、`json.GetOrDefault`、`Device.SetTransform`、`window.Create` 的 `Hidden` 选项、`Device.GetCapabilities`、`Device.GetStats`、`Device.DrawInstanced` 及实例语义支持、`Shader.CreateHlsl`、`RenderTarget.ReadImage`、`RenderTarget.CreateDepth`、`Texture.CreateCube`、`RenderTarget.CreateCubeFace`、`Texture.LoadHdr` 和 `Texture.DecodeHdr` 的新版 Feather。请保持 feather.exe、modules 中的原生模块和声明来自同一次构建。以下 PowerShell 命令以 RenderKit.fe 仓库为工作目录。
 
 ```powershell
 $fe = '..\..\ProjectFeather\build\arch-test\feather.exe'
@@ -50,11 +52,67 @@ $fe = '..\..\ProjectFeather\build\arch-test\feather.exe'
 
 [Hello.fe](examples/Hello.fe) 默认 D3D11，可运行 `& $fe run examples/Hello.fe -- d3d12`。[Orbit.fe](examples/Orbit.fe) 使用 Windows D3D11，运行时编译 [星空](examples/Sky.hlsl)、[云带](examples/Gas.hlsl) 和 [星环](examples/Rings.hlsl)。截图模式会将 2400×1520 离屏画面缩小为 1200×760。
 
+## 车漆、玻璃和环境
+
+运行 [Materials.cmd](Materials.cmd)。从左到右依次为普通金属、同色清漆车漆、薄玻璃和厚玻璃。按 C 开关第二颗球的清漆，G 开关玻璃透射，R 旋转环境光。示例代码见 [Materials.fe](examples/Materials.fe)。
+
+![从左到右对比金属、清漆、薄玻璃与厚玻璃](materials.png)
+
+```feather
+var paint = rk.StandardMaterial(0.87,0.12,0.044,0.84,0.46);
+paint.Clearcoat = 1;
+paint.ClearcoatRoughness = 0.085;
+
+var glass = rk.StandardMaterial(1,1,1,0,0.065);
+glass.Transmission = 1;
+glass.IOR = 1.52;
+glass.Thickness = 1.42;
+glass.AttenuationDistance = 1;
+glass.AttenuationColor = math.Vec3.Create(0.055,0.51,0.68);
+```
+
+[Standard.hlsl](src/shaders/Standard.hlsl) 用第二层 GGX 高光表现清漆，按菲涅耳反射率衰减底层。透射使用线性 HDR 场景快照，按折射率计算折射方向。Thickness 和 AttenuationDistance 使用相同的场景单位，厚度每增加一个衰减距离，透射颜色就乘一次线性 AttenuationColor。距离为 0 表示不吸收。透明混合仍由 AlphaMode 控制。
+
+- 支持 glTF 的 `KHR_materials_clearcoat`、`KHR_materials_transmission`、`KHR_materials_ior`、`KHR_materials_volume` 参数。清漆、清漆粗糙度、清漆法线、透射和厚度的独立贴图暂未接入，遇到时会在 `model.Warnings` 提示。
+- 快照包含不透明物体和背景。每帧只取一次，无法看到另一块玻璃或后绘制的半透明物体。采样越出屏幕时使用环境光。带形变目标的网格占用 t7，透射只采样环境。透射物体不投射实心阴影。厚度由材质给定，不自动计算背面距离。
+- `scene.BackgroundMap` 与 `scene.Environment` 都接受线性 RGBA16F 经纬度全景或立方体纹理。前者决定可见背景，后者决定光照与反射。各自使用 BackgroundRotation、EnvironmentRotation（弧度）和 BackgroundIntensity、EnvironmentIntensity，默认背景仍用纯色。
+
+### 反射探针
+
+在 BeginFrame 和 EndFrame 之间调用 `probe.Capture(app.Graphics,scene)`，一次渲染六面。按需更新可避免每帧重复捕获。采集时请隐藏被反射物体，移除对当前探针的环境和背景引用。捕获会暂时使用线性输出，结束后恢复原来的后处理链。
+
+```feather
+var probe = rk.ReflectionProbe(app.Device,256);
+probe.Position = math.Vec3.Create(0,1,0);
+app.Device.BeginFrame();
+try {
+    probe.Capture(app.Graphics,scene);
+    scene.Environment = probe.Texture;
+    app.Graphics.Render(scene,camera);
+} finally { app.Device.EndFrame(); }
+```
+
+也可以将 `probe.Texture` 赋给 `scene.BackgroundMap` 作为天空盒。探针按场景使用，不自动混合多个探针。解除所有引用后调用 `probe.Dispose()`。
+
+### 纹理坐标与颜色
+
+`material.SetUV(slot,uv=0,x=0,y=0,angle=0,sx=1,sy=1)` 与 glTF 的 `KHR_texture_transform` 使用相同顺序。先按两轴缩放，再绕 UV 原点旋转（弧度），最后平移。扩展中指定的 texCoord 优先于纹理引用中的 texCoord。可选 UV0 和 UV1。比如 `paint.SetUV(2,1,0.25,0,math.Pi/2,2,1)` 只改变法线贴图。底色变换同步用于镂空、阴影和几何预处理。
+
+| slot | 贴图 | 采样约定 |
+| --- | --- | --- |
+| 0 | Map | RGB 从 sRGB 转到线性，Alpha 保持线性 |
+| 1 | OrmMap | 线性数据，G 为粗糙度，B 为金属度 |
+| 2 | NormalMap | 线性切线空间法线，使用第二套 UV 或旋转时按变换后的 UV 重建切线 |
+| 3 | OcclusionMap | 线性 R，未单独绑定时从 OrmMap 取 R |
+| 4 | EmissiveMap | RGB 从 sRGB 转到线性，再乘线性 Emissive |
+
+顶点色和 glTF 材质因子按线性值处理。脚本设置的 Material.Color 使用 sRGB。内置材质和后处理的最终显示采用同一条分段 sRGB 曲线。纹理解码器保留编码值，同一图像可用于不同用途，颜色转换在 HLSL 中执行。
+
 ## Koi、蒙皮与形变
 
 [Koi.fe](examples/Koi.fe) 从同一个 [Koi.glb](examples/Koi.glb) 模板创建两条鱼，各自播放 Swim 动画。按 A 暂停，B 切换骨骼，F 切换鱼鳍形变，S 切换投影。鱼身有四节骨骼，两片鱼鳍分别由形变目标控制。[Pond.hlsl](examples/Pond.hlsl) 负责池底的水波光纹和接收阴影。[Koi.blend](examples/Koi.blend) 保存了鱼的骨架、形变键、内嵌贴图和 Swim 动画，可直接在 Blender 编辑。运行 `& $fe run examples/BakeKoi.fe` 会按脚本重新生成 GLB，覆盖同名文件。
 
-- glTF 的 joints、inverseBindMatrices、JOINTS_0 和 WEIGHTS_0 生成每个蒙皮实例的 `Mesh.Skin`。关节矩阵按 `inverse(meshWorld) * jointWorld * inverseBind` 计算，缺少逆绑定矩阵时使用单位矩阵。关节数量由 RGBA32F 骨骼纹理高度限制，每个顶点最多四个关节影响。权重归一化后用于线性混合。
+- glTF 的 joints、inverseBindMatrices、JOINTS_0 和 WEIGHTS_0 生成每个蒙皮实例的 `Mesh.Skin`。关节矩阵按 `inverse(meshWorld) * jointWorld * inverseBind` 计算，缺少逆绑定矩阵时使用单位矩阵。关节数量由 RGBA32F 骨骼纹理高度限制，每个顶点最多八个关节影响。可选的 JOINTS_1 和 WEIGHTS_1 必须成对提供。两组权重合并归一化，颜色、阴影和运动矢量使用相同的蒙皮规则。
 - [Mesh.hlsl](src/shaders/Mesh.hlsl) 先按目标权重叠加局部坐标下的位置、法线和切线增量，再执行蒙皮。每个网格最多 32 个形变目标，实际数据还需能装入一张 RGBA32F 纹理。同一节点的多个 primitive 共享 Weights 数组，按下标修改即可。不同节点可对同一几何设置独立的权重，节点初值优先于网格默认值。
 - 通过 `clip.Add(node,"weights",times,values)` 添加表情或鱼鳍动画。每个时刻连续存放所有目标的权重。三次样条依次存入全部入切线、全部权重、全部出切线。
 - 部分 Blender 导出设置会把骨骼和形变分开。若它们对应同一段动作，用 `model.Mixer.Play(rk.CombineClips("Swim",model.Animations))` 合并互不冲突的轨道，持续时间取最长片段。多个片段写入同一节点的同一属性会报错，请分开播放或只合并选中的片段。
@@ -122,7 +180,7 @@ scene.Add(sun);
 - `LoadGltf(device,path,sceneIndex=-1)` 返回可直接加入场景的 GltfModel。默认使用文件指定的场景，未指定时选第一个。没有场景列表时按父子关系寻找根节点。也可用 `render.GltfDocument.Parse(bytesOrText,baseDir)` 和 `rk.ImportGltf(device,document,sceneIndex)` 从内存加载。
 - 导入器保留节点名称、层级、矩阵或 TRS，按 primitive 拆出子 Mesh，同一模型内复用几何、材质和纹理。修改共享材质会影响所有引用它的节点。若 `model.CameraNodes.Length > 0`，`model.Camera(i)` 会按当前世界矩阵创建相机快照，默认 i 为 0。
 - 支持金属度与粗糙度、底色、法线、环境遮蔽、自发光、顶点色、双面、透明模式、`KHR_materials_unlit` 和 `KHR_materials_emissive_strength`。图像支持 GLB 的 bufferView、base64 data URI 和相对文件。外部资源以文档所在目录或 baseDir 为基准。
-- 支持三角网格与稀疏 accessor。内置材质可按贴图分别选择 UV0 或 UV1。未知必需扩展、第三套 UV 或不支持的拓扑会报错。查看 `model.Warnings` 了解被忽略的可选功能。暂不支持 Draco、Meshopt 和 KTX2 解码。
+- 支持三角网格与稀疏 accessor。内置材质可按贴图分别选择 UV0 或 UV1。未知必需扩展、第三套 UV 或不支持的拓扑会报错。查看 `model.Warnings` 了解被忽略的可选功能。压缩网格与纹理的依赖见下文。
 - 节点的 `CastShadow`、`ReceiveShadow` 开关作用于整个子树。内置材质使用 [Shadow.hlsl](src/shaders/Shadow.hlsl) 做加权 PCF。MASK 在颜色与深度阶段使用同一裁剪规则，BLEND 按网格原点从远到近混合，关闭深度写入，不投影。相交的透明面可能需要拆成多个网格。自定义片元着色器需自行处理透明度、裁剪与接收阴影。投影与内置颜色阶段共享蒙皮和形变计算。自定义顶点着色器中的额外变形不会自动写入阴影。
 
 ## 播放动画
@@ -185,7 +243,7 @@ scene.Add(rk.Mesh(rk.SphereGeometry(),brass));
 
 - `StandardMaterial(r,g,b,metalness,roughness)` 使用 GGX 镜面分布和 Schlick Fresnel。前三个参数和 Map 采用 sRGB。Metalness 和 Roughness 通常取 0 到 1，粗糙度最低按 0.055 计算。Emission 是底色自发光倍数。
 - `OrmMap` 使用线性数据，R 是环境遮蔽，G 和 B 分别乘以粗糙度和金属度。NormalMap 是切线空间法线，NormalScale 缩放 XY，着色器优先采用模型切线，缺失时根据世界位置和 UV 的屏幕导数重建。两者都可省略。
-- `scene.Environment` 接受线性 RGBA16F 经纬度全景。可用 `Texture.LoadHdr` 或 `Texture.DecodeHdr` 读取 Radiance RGBE（-Y +X），不支持 EXR。EnvironmentRotation 的单位为弧度。环境只参与光照，背景由场景单独绘制。
+- `scene.Environment` 接受线性 RGBA16F 经纬度全景和立方体纹理。可用 `Texture.LoadHdr` 或 `Texture.DecodeHdr` 读取 Radiance RGBE（-Y +X），不支持 EXR。EnvironmentRotation 的单位为弧度。使用 BackgroundMap 独立设置背景。
 - [Environment.hlsl](src/shaders/Environment.hlsl) 在 GPU 端为一张全景生成六档粗糙度反射、漫反射和 BRDF 查找表。首次渲染与更换全景会触发预处理，旋转和强度变化复用缓存。若原地修改同一张纹理，调用 `app.Graphics.InvalidateEnvironment()` 让下一帧重新处理。
 - 用 `.\Studio.cmd "D:\lighting\my.hdr"` 试用自己的全景。示例全景由 [BakeStudio.fe](examples/BakeStudio.fe) 生成，执行 `& $fe run examples/BakeStudio.fe` 可重新生成该文件。
 
@@ -213,7 +271,7 @@ pipe.Scale = 0.85;
 ```
 
 - `Move(fromIndex,toIndex)` 使用从 0 开始的索引。`Remove(effect)` 移除效果。`Enabled` 控制整个处理链或单个效果。`Scale` 设置主场景和后处理的内部分辨率比例，取值大于 0 且不超过 4，目标尺寸保持不变。
-- 默认空链直接渲染。加入效果、设置缩放或指定调试输出时，场景写入线性 RGBA16F。此时自定义片元着色器也应输出线性值。`Output = "color"` 在最后一步转换到 sRGB。`Output = "linear"` 保留处理后的线性值，若要保留超过 1 的亮度，请传入浮点离屏目标，且不要加入色调映射。关闭整条链恢复直接绘制。
+- 无透射材质时，默认空链直接渲染。使用透射、加入效果、设置缩放或指定调试输出时，场景写入线性 RGBA16F。此时自定义片元着色器也应输出线性值。`Output = "color"` 在最后一步转换到 sRGB。`Output = "linear"` 保留处理后的线性值，若要保留超过 1 的亮度，请传入浮点离屏目标，且不要加入色调映射。关闭整条链会跳过可选效果，透射仍需要线性场景快照。
 - `Output` 还支持 `"depth"`、`"normals"` 和 `"motion"`。调试输出跳过颜色效果。深度按相机 Near 和 Far 归一化，法线从 −1 至 1 映射至 0 至 1，运动矢量的零值映射到红绿通道的 0.5。
 
 | 效果 | 参数与行为 |
@@ -278,7 +336,7 @@ while (app.Poll(orbit)) {
 ```
 
 - `FragmentMaterial(device, fragment, shaders="src/shaders")` 使用默认的 Mesh.hlsl。按顺序接收 float4 SV_POSITION、float4 TEXCOORD0（xy 为 UV0，zw 为 UV1）、float3 TEXCOORD1（世界法线）、float3 TEXCOORD2（世界坐标）、float4 COLOR0 和 float4 TEXCOORD3（切线和手性）。只用 UV0 可声明 float2 TEXCOORD0。可省略末尾不用的参数。
-- `ShaderMaterial(device, vertex, fragment)` 可自定义两个阶段。两个字符串也可以用 `stdio.IO.ReadAllText` 读取。顶点属性有 POSITION、NORMAL、TANGENT、TEXCOORD0、TEXCOORD1、COLOR0。带关节时定义 RK_SKIN，可读取 BLENDINDICES 和 BLENDWEIGHT。自定义顶点阶段自行处理蒙皮与形变，t7/s7 与 t8/s8 分别用于形变和骨骼。编译一次后复用材质，出错时查看 `err.message`。
+- `ShaderMaterial(device, vertex, fragment)` 可自定义两个阶段。两个字符串也可以用 `stdio.IO.ReadAllText` 读取。顶点属性有 POSITION、NORMAL、TANGENT、TEXCOORD0、TEXCOORD1、COLOR0。带关节时定义 RK_SKIN，第一组关节使用 BLENDINDICES 和 BLENDWEIGHT，第二组使用 TEXCOORD6 和 TEXCOORD7。自定义顶点阶段自行处理蒙皮与形变，t7/s7 与 t8/s8 分别用于形变和骨骼。编译一次后复用材质，出错时查看 `err.message`。
 - `mat.SetVec4(name,x,y=0,z=0,w=0)` 按名称缓存 Uniform。矩阵和数组用 `mat.Set(uniform, values)`，其中 values 为列主序或连续分量数组。标量放在 float4 的 x 分量。
 - [Shadow.hlsl](src/shaders/Shadow.hlsl) 声明灯光和阴影数据。`u_rkLights.x` 是灯数，`u_rkLightData[64]` 每盏灯占 4 个 float4。用 `incident(i,world,normal,receiver,toLight)` 获取含衰减和投影的辐照颜色及指向光源的向量，i 从 0 开始。平面阴影用 t6、t9 至 t13，立方体用 t14、t15，比较采样器使用对应的 s 寄存器。拼接源码的示例见 [Koi.fe](examples/Koi.fe)。
 - `u_rkEye` 在透视模式下是相机位置和 1，正交模式下是朝向相机的方向和 0。`u_rkNormal` 是模型矩阵的逆转置。材质的 Map 绑定到 t0 和 s0，采样器名为 `s_rkMap`。
@@ -312,6 +370,37 @@ scene.Add(lod);
 ```
 
 用 AddLevel 按递增距离添加子节点，第一级从 0 开始。LOD 以节点的世界坐标到主相机的距离选级，所有阴影视图复用这个选择。默认 Hysteresis 为 0.1，上例在 15 处切换为低精度，回到 13.5 以内才恢复高精度。
+
+## 压缩资源和异步加载
+
+Meshopt 直接使用 Feather 内置解码器，支持 EXT 和 KHR 两种扩展名。Draco 索引三角形和 KTX2 使用可选的 Windows 动态库。下面的设置只影响当前 PowerShell 会话，路径请指向可信的库目录。普通模型与材质对照示例无需 Blender。
+
+```powershell
+$env:FEATHER_RENDER_CODECS = 'E:\SteamLibrary\steamapps\common\Blender\blender.shared'
+.\Test.ps1
+```
+
+- Draco 使用 Blender 5.3 的 `bf_intern_draco_bridge.dll` 和 `draco.dll`。KTX2 使用 `ktx.dll`。库按需加载，缺少解码器时错误信息会指出所需文件。仓库未打包这些 DLL。
+- `render.Texture.LoadKtx2(device,path)` 和 `DecodeKtx2(device,bytes)` 接受二维 Basis ETC1S、UASTC 或 RGBA8，支持单级和完整 mip 链。Basis 优先转为 BC7，否则使用 RGBA8。用 Format 和 MipCount 检查实际结果。glTF 通过 `KHR_texture_basisu` 引用。KTX2 纹理创建后不可 Update。
+
+```feather
+def Report(value: number): void { stdio.Console.PrintLine(value); }
+
+var request = rk.LoadGltfAsync(app.Device,"examples/Harbor.glb");
+request.OnProgress.Add(Report);
+while (app.Poll(controls)) {
+    if (!request.Done && request.Poll(1) && !request.Cancelled) {
+        scene.Add(request.Result);
+    }
+    app.Render(scene,camera);
+}
+if (!request.Done) { request.Cancel(); }
+if (request.Result!=null) { request.Result.Dispose(); }
+```
+
+后台任务读取整份文档、构建 CPU 网格、读取外部图像并解码 PNG/JPEG。每帧在设备线程调用一次 `Poll(budget)`，每个预算单位上传一个共享网格（含形变数据）或一张纹理，默认预算为 1。KTX2 转码、顶点打包与最后的节点实例化在设备线程执行，单项耗时可能超过一帧。多场景文件也会预加载整份资源。
+
+Progress 从 0 增至 1，前半段表示后台准备，后半段表示上传与实例化。通知在 Poll 内执行。完成时 Result 为 GltfModel，失败时 Poll 抛出错误并释放已上传资源。Cancel 停止后续上传并释放部分结果，后台任务在工作项之间检查取消。底层文件读取和单次解码不会被强制中断。
 
 ## 共享 glTF 资源
 
@@ -367,4 +456,6 @@ var app = rk.Application(320,240,"Offscreen","d3d11","src/shaders",true);
 - [PunctualTests.fe](tests/PunctualTests.fe) 检查灯光导入、锥角、衰减、阴影预算、六面投影、级联交界和相机微移。用 Blender 5.3.1 在独立后台进程执行 `blender --background --factory-startup --python tests/ExportLights.py` 可重新生成 [Punctual.gltf](tests/Punctual.gltf)。
 - [SceneTests.fe](tests/SceneTests.fe) 检查多场景选择、相机、共享网格和材质、GLB 内嵌图片、透明排序、镂空投影、遮挡物移动和软阴影边缘。
 - [AnimationTests.fe](tests/AnimationTests.fe) 检查独立混合器、三种插值、倒放与循环、连续交叉淡入淡出、分层权重、手写轨道，以及两个 Direct3D 后端上的帆船位移和首尾像素。
+- [MaterialTests.fe](tests/MaterialTests.fe) 检查五套贴图变换、sRGB 转换、清漆、折射、厚度吸收、背景与环境旋转、探针捕获和天空盒方向。
+- [AssetTests.fe](tests/AssetTests.fe) 对比无压缩与 Meshopt 的顶点和索引，检查异步通知、取消、错误回收。设置 `FEATHER_RENDER_CODECS` 或传入 `.\Test.ps1 -CodecDirectory <目录>` 时验证 Draco、Basis 和四级 mip 采样，未配置时检查缺少解码器的报错。压缩样本可用 Blender 后台运行 [ExportCodecs.py](tests/ExportCodecs.py) 重新生成。
 - [DeformTests.fe](tests/DeformTests.fe) 验证逆绑定矩阵、关节混合、UV1、形变初值、实例隔离、片段合并、阴影位置与自定义片元材质。

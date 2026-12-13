@@ -4,6 +4,12 @@ import math;
 import os;
 import stdio;
 
+def Linear(value: number) {
+    var c = value/255;
+    if (c<=0.04045) { return c/12.92; }
+    return math.Pow((c+0.055)/1.055,2.4);
+}
+
 def Check(ok: bool, why: string) {
     if (!ok) { throw Error(why); }
 }
@@ -79,7 +85,7 @@ def CheckLights(app: rk.Application, rt: render.RenderTarget) {
     if (near!=null) {
         point.Position = math.Vec3.Create(0,0,2);
         var far = Capture(app,scene,camera,rt);
-        var ratio = math.Pow(near.GetPixel(128,128)[0]/far.GetPixel(128,128)[0],2.2);
+        var ratio = Linear(near.GetPixel(128,128)[0])/Linear(far.GetPixel(128,128)[0]);
         Check(math.Abs(ratio-4)<0.16,"inverse square");
         point.Range = 2;
         Check(Capture(app,scene,camera,rt).GetPixel(128,128)[0]==0,"finite range");

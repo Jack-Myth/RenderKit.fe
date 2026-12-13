@@ -1,0 +1,204 @@
+import rk from "../src/RenderKit";
+import math;
+import os;
+import stdio;
+import json;
+import render;
+
+def Check(ok: bool, label: string) {
+    if (!ok) { throw Error(label); }
+}
+
+def Info(i: number) {
+    return {index:0,texCoord:1-i%2,extensions:{KHR_texture_transform:{
+        offset:[i*0.1,i*0.2],scale:[i+1,i+2],rotation:math.Pi*0.5,texCoord:i%2}}};
+}
+
+def Import(d: render.Device) {
+    var root = render.GltfDocument.Load("tests/Pair.gltf").GetRoot() as object;
+    var materials = root.materials as Array;
+    root.extensionsRequired = ["KHR_texture_transform","KHR_materials_ior","KHR_materials_clearcoat",
+                               "KHR_materials_volume","KHR_materials_transmission"];
+    materials[0] = {pbrMetallicRoughness:{baseColorTexture:Info(0),metallicRoughnessTexture:Info(1)},
+        normalTexture:Info(2),occlusionTexture:Info(3),emissiveTexture:Info(4),
+        extensions:{KHR_materials_clearcoat:{clearcoatFactor:0.75,clearcoatRoughnessFactor:0.15},
+            KHR_materials_ior:{ior:1.33},KHR_materials_transmission:{transmissionFactor:0.8},
+            KHR_materials_volume:{thicknessFactor:2,attenuationDistance:3,attenuationColor:[0.1,0.2,0.3]}}};
+    var model = rk.ImportGltf(d,render.GltfDocument.Parse(json.Stringify(root)));
+    var mesh = model.Child(0).Child(0).Child(0) as rk.Mesh;
+    var mat = mesh.Surface as rk.StandardMaterial;
+    Check(mat.Clearcoat==0.75 && mat.ClearcoatRoughness==0.15 && mat.Transmission==0.8 && mat.IOR==1.33 &&
+          mat.Thickness==2 && mat.AttenuationDistance==3 && mat.AttenuationColor.Y==0.2,"glTF optical properties");
+    Check(mat.Map==mat.NormalMap && model.Warnings.Length==0,"shared image, independent transforms");
+    for (var i=0; i<5; i+=1) {
+        var p = 8*i;
+        Check(math.Abs(mat.UV[p])<0.00001 && mat.UV[p+1]==-i-2 && mat.UV[p+4]==i+1 &&
+              mat.UV[p+2]==i*0.1 && mat.UV[p+6]==i*0.2 && mat.UV[p+3]==i%2,"offset, rotation, scale and UV override");
+    }
+    model.Dispose();
+}
+
+def Frame(app: rk.Application, scene: rk.Scene, target: render.RenderTarget) {
+    var camera = rk.PerspectiveCamera(45);
+    camera.Position = math.Vec3.Create(0,0,3);
+    app.Device.BeginFrame();
+    try { app.Graphics.Render(scene,camera,target); }
+    finally { app.Device.EndFrame(); }
+    return target.ReadImage();
+}
+
+def Pixel(app: rk.Application, scene: rk.Scene, target: render.RenderTarget) {
+    return Frame(app,scene,target).GetPixel(64,64);
+}
+
+def Layers(app: rk.Application, target: render.RenderTarget) {
+    var scene = rk.Scene();
+    var back = rk.Material();
+    back.Unlit = true;
+    var paper = rk.Mesh(rk.PlaneGeometry(4,4),back);
+    paper.Position = math.Vec3.Create(0,0,-1);
+    scene.Add(paper);
+    var glass = rk.StandardMaterial();
+    glass.Transmission = 1;
+    glass.AttenuationDistance = 1;
+    glass.AttenuationColor = math.Vec3.Create(0.25,1,1);
+    var ball = rk.Mesh(rk.SphereGeometry(0.75,64,48),glass);
+    scene.Add(ball);
+    scene.EnvironmentIntensity = 0;
+    glass.Thickness = 0;
+    var clear = Pixel(app,scene,target);
+    glass.Thickness = 1;
+    var thin = Pixel(app,scene,target);
+    glass.Thickness = 2;
+    var thick = Pixel(app,scene,target);
+    Check(clear[0]>245 && thin[0]>125 && thin[0]<145 && thick[0]<80 && thick[1]>245,"Beer-Lambert absorption");
+    back.Color = math.Vec3.Create(1,0,0);
+    paper.Position = math.Vec3.Create(2.15,0,-1);
+    scene.Background = [0,0,0,1];
+    glass.AttenuationDistance = 0;
+    glass.IOR = 1;
+    var a = Frame(app,scene,target);
+    glass.IOR = 1.7;
+    var b = Frame(app,scene,target);
+    var delta = 0;
+    for (var x=32; x<96; x+=1) { delta += math.Abs(a.GetPixel(x,64)[0]-b.GetPixel(x,64)[0]); }
+    Check(delta>500,"screen-space refraction changes with IOR");
+    var sky = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
+    scene.Remove(paper);
+    scene.Environment = sky;
+    scene.EnvironmentIntensity = 1;
+    scene.BackgroundMap = sky;
+    glass.Transmission = 0;
+    glass.IOR = 1.5;
+    glass.Metalness = 1;
+    glass.Roughness = 0.65;
+    glass.Color = math.Vec3.Create(0.45,0.1,0.1);
+    var plain = Frame(app,scene,target);
+    glass.Clearcoat = 1;
+    var coat = Frame(app,scene,target);
+    scene.BackgroundRotation = 1.2;
+    var rotated = Frame(app,scene,target);
+    scene.EnvironmentRotation = 1.2;
+    var both = Frame(app,scene,target);
+    var shine = 0;
+    var skyShift = 0;
+    var specShift = 0;
+    for (var x=2; x<126; x+=1) {
+        var corner = rotated.GetPixel(x,4)[0];
+        skyShift += math.Abs(corner-coat.GetPixel(x,4)[0]);
+        Check(corner==both.GetPixel(x,4)[0],"environment leaves background fixed");
+        if (x>32 && x<96) {
+            var center = coat.GetPixel(x,64)[0];
+            Check(center==rotated.GetPixel(x,64)[0],"background leaves reflection fixed");
+            shine += math.Abs(center-plain.GetPixel(x,64)[0]);
+            specShift += math.Abs(center-both.GetPixel(x,64)[0]);
+        }
+    }
+    Check(shine>40 && skyShift>100 && specShift>40,"coat and independent rotations");
+    sky.Dispose();
+}
+
+def Probe(app: rk.Application, target: render.RenderTarget) {
+    var scene = rk.Scene();
+    scene.Background = [0,0,0,1];
+    var red = rk.Material(1,0,0);
+    red.Unlit = true;
+    var wall = rk.Mesh(rk.PlaneGeometry(4,4),red);
+    wall.Position = math.Vec3.Create(0,0,-3);
+    scene.Add(wall);
+    var probe = rk.ReflectionProbe(app.Device,64);
+    var post = scene.Post;
+    app.Device.BeginFrame();
+    try { probe.Capture(app.Graphics,scene); }
+    finally { app.Device.EndFrame(); }
+    Check(scene.Post==post && probe.Texture.IsCube,"capture restores post chain");
+    scene.Remove(wall);
+    scene.BackgroundMap = probe.Texture;
+    scene.Environment = probe.Texture;
+    var pixel = Pixel(app,scene,target);
+    Check(pixel[0]>240 && pixel[1]<8,"cube capture and skybox orientation");
+    scene.BackgroundRotation = math.Pi;
+    Check(Pixel(app,scene,target)[0]<8,"opposite cube face");
+    probe.Dispose();
+}
+
+def Colors(app: rk.Application, target: render.RenderTarget) {
+    var scene = rk.Scene();
+    var m = rk.StandardMaterial();
+    var plane = rk.Mesh(rk.PlaneGeometry(2,2),m);
+    scene.Add(plane);
+    var image = render.Image.Create(2,1);
+    image.SetPixel(0,0,128,64,32,255);
+    image.SetPixel(1,0,48,200,36,255);
+    var tex = render.Texture.CreateFromImage(app.Device,image,{MinFilter:"point",MagFilter:"point"});
+    m.Map = tex;
+    m.Unlit = true;
+    m.SetUV(0,0,0.25,0,0,0,1);
+    Check(Pixel(app,scene,target)[0]==128,"sRGB base roundtrip");
+    m.SetUV(0,0,0.75,0,0,0,1);
+    Check(Pixel(app,scene,target)[1]==200,"base offset");
+    scene.EnvironmentIntensity = 0;
+    m.Unlit = false;
+    m.EmissiveMap = tex;
+    m.Emissive = math.Vec3.One();
+    m.SetUV(4,0,0.25,0,0,0,1);
+    Check(Pixel(app,scene,target)[0]==128,"independent sRGB emissive map");
+    m.Map = null;
+    m.Emissive = math.Vec3.Zero();
+    m.EmissiveMap = null;
+    var light = rk.DirectionalLight();
+    light.Direction = math.Vec3.Create(0,0,-1);
+    light.Intensity = 1;
+    scene.Add(light);
+    m.Roughness = 128/255;
+    var reference = Pixel(app,scene,target);
+    image.Clear(255,128,255);
+    m.OrmMap = render.Texture.CreateFromImage(app.Device,image);
+    m.Roughness = 1;
+    var mapped = Pixel(app,scene,target);
+    Check(math.Abs(reference[0]-mapped[0])<=1,"roughness is linear");
+    image.Clear(128,128,255);
+    m.NormalMap = render.Texture.CreateFromImage(app.Device,image);
+    var flat = Pixel(app,scene,target);
+    Check(math.Abs(reference[0]-flat[0])<=1,"neutral linear normal");
+    m.OrmMap.Dispose();
+    m.NormalMap.Dispose();
+    tex.Dispose();
+}
+
+def main() {
+    var backend = "d3d11";
+    if (os.Args().Length>0) { backend = os.Args()[0]; }
+    var app = rk.Application(128,128,"Materials",backend,"src/shaders",true);
+    try {
+        Import(app.Device);
+        if (backend!="noop") {
+            var target = render.RenderTarget.Create(app.Device,128,128);
+            Colors(app,target);
+            Layers(app,target);
+            Probe(app,target);
+            target.Dispose();
+        }
+    } finally { app.Close(); }
+    stdio.Console.PrintLine("Material tests passed ("+backend+")");
+}

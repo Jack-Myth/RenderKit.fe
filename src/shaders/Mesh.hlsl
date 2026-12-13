@@ -65,6 +65,7 @@ Vertex main(float3 p:POSITION, float3 n:NORMAL, float2 uv:TEXCOORD0, float2 uv1:
             float4 color:COLOR0, float4 tangent:TANGENT,
 #ifdef RK_SKIN
             float4 ids:BLENDINDICES, float4 weights:BLENDWEIGHT,
+            float4 ids1:TEXCOORD6, float4 weights1:TEXCOORD7,
 #endif
 #ifdef RK_INSTANCE
             float4 c0:TEXCOORD31, float4 c1:TEXCOORD30, float4 c2:TEXCOORD29,
@@ -83,6 +84,8 @@ Vertex main(float3 p:POSITION, float3 n:NORMAL, float2 uv:TEXCOORD0, float2 uv1:
     if (u_rkDeform.z>0) {
         float4x4 priorSkin = oldBone(ids.x)*weights.x + oldBone(ids.y)*weights.y +
                              oldBone(ids.z)*weights.z + oldBone(ids.w)*weights.w;
+        if (any(weights1)) priorSkin += oldBone(ids1.x)*weights1.x + oldBone(ids1.y)*weights1.y +
+                                       oldBone(ids1.z)*weights1.z + oldBone(ids1.w)*weights1.w;
         old = mul(priorSkin,float4(old,1)).xyz;
     }
 #endif
@@ -102,6 +105,8 @@ Vertex main(float3 p:POSITION, float3 n:NORMAL, float2 uv:TEXCOORD0, float2 uv1:
     if (u_rkDeform.z>0) {
         float4x4 skin = bone(ids.x)*weights.x + bone(ids.y)*weights.y +
                         bone(ids.z)*weights.z + bone(ids.w)*weights.w;
+        if (any(weights1)) skin += bone(ids1.x)*weights1.x + bone(ids1.y)*weights1.y +
+                                       bone(ids1.z)*weights1.z + bone(ids1.w)*weights1.w;
         p = mul(skin,float4(p,1)).xyz;
         float3x3 m = (float3x3)skin;
         // Cofactors give inverse transpose up to a scalar. Normalize in the pixel shader.

@@ -98,6 +98,10 @@ export class Lighting {
     private var directory: string;
     private var quad: geo.Geometry;
     private var bake: render.Pipeline;
+    private var cubeBake: render.Pipeline;
+    private var sky: render.Pipeline;
+    private var cubeSky: render.Pipeline;
+    private var skyParams: render.Uniform;
     private var standard: SurfacePass;
     private var occlusion: render.Uniform;
     private var emissive: render.Uniform;
@@ -113,6 +117,7 @@ export class Lighting {
         this.device = device;
         this.directory = directory;
         this.quad = geo.Plane(2,2);
+        this.skyParams = render.Uniform.Create(device,"u_rkSky","Vec4");
         this.standard = Surface(device,directory,"Standard");
         this.source = render.Uniform.Create(device,"s_rkSource","Sampler");
         this.environment = render.Uniform.Create(device,"s_rkAtlas","Sampler");
@@ -129,6 +134,27 @@ export class Lighting {
         this.quad.Bind(this.device);
     }
 
+    private def Panorama(name: string, cube: bool) {
+        var shader = Source(this.directory,"Radiance")+"\n"+Source(this.directory,name);
+        if (cube) { shader = "#define RK_CUBE 1\n"+shader; }
+        var program = render.Shader.CreateHlsl(this.device,Source(this.directory,"Screen"),shader);
+        return render.Pipeline.Create(this.device,{Shader:program,Cull:"none",DepthTest:"none",DepthWrite:false});
+    }
+
+    def Sky(texture: render.Texture, angle: number, intensity: number, linear: number) {
+        if (texture==null) { return; }
+        if (texture.IsDisposed() || texture.Format!="RGBA16F") { throw Error("expected a live RGBA16F background"); }
+        if (texture.IsCube) {
+            if (this.cubeSky==null) { this.cubeSky = this.Panorama("Sky",true); }
+            this.Screen(this.cubeSky,texture);
+        } else {
+            if (this.sky==null) { this.sky = this.Panorama("Sky",false); }
+            this.Screen(this.sky,texture);
+        }
+        this.device.SetUniform(this.skyParams,[angle,intensity,linear,0]);
+        this.device.Draw();
+    }
+
     def InvalidateEnvironment() { this.cached = null; }
 
     def PrepareEnvironment(texture: render.Texture) {
@@ -140,11 +166,14 @@ export class Lighting {
             throw Error("expected a live RGBA16F environment texture");
         }
         if (texture == this.cached) { return; }
-        if (this.bake == null) { this.bake = ScreenPass(this.device,this.directory,"Environment"); }
+        if (texture.IsCube) {
+            if (this.cubeBake==null) { this.cubeBake = this.Panorama("Environment",true); }
+        } else if (this.bake==null) { this.bake = this.Panorama("Environment",false); }
         if (this.atlas == null) { this.atlas = Buffer(this.device,384,192*8); }
         this.device.BeginPass(this.atlas.Target);
         try {
-            this.Screen(this.bake,texture);
+            if (texture.IsCube) { this.Screen(this.cubeBake,texture); }
+            else { this.Screen(this.bake,texture); }
             this.device.Draw();
             this.cached = texture;
         } finally { this.device.EndPass(); }

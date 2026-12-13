@@ -54,7 +54,12 @@ export class Material {
     var Map: render.Texture;
     var Unlit = false;
     var Name: string;
-    var UV1Mask = 0;
+    // Two affine rows per map. Slots are base, metallic/roughness, normal, occlusion, emissive.
+    var UV: Array<number> = [];
+
+    def SetUV(slot: number, uv = 0, x = 0, y = 0, angle = 0, sx = 1, sy = 1) {
+        gltf.SetUV(this.UV,slot,uv,x,y,angle,sx,sy);
+    }
     var AlphaMode = "MASK";
     var AlphaCutoff = 0.5;
     var Opacity = 1;
@@ -62,10 +67,21 @@ export class Material {
     var Gloss = 0.25;
     var Emission = 0;
 
-    def Material(r = 1, g = 1, b = 1) { this.Color = math.Vec3.Create(r,g,b); }
+    def Material(r = 1, g = 1, b = 1) {
+        this.Color = math.Vec3.Create(r,g,b);
+        this.UV.SetLength(40);
+        for (var i=0; i<5; i+=1) { this.SetUV(i); }
+    }
 }
 
 export class StandardMaterial extend Material {
+    var Clearcoat = 0;
+    var ClearcoatRoughness = 0;
+    var Transmission = 0;
+    var IOR = 1.5;
+    var Thickness = 0;
+    var AttenuationDistance = 0;
+    var AttenuationColor: math.Vec3;
     var Metalness = 0;
     var Roughness = 0.5;
     var OrmMap: render.Texture;
@@ -79,6 +95,7 @@ export class StandardMaterial extend Material {
     def StandardMaterial(r = 1, g = 1, b = 1, metalness = 0, roughness = 0.5) {
         super(r,g,b);
         this.Emissive = math.Vec3.Zero();
+        this.AttenuationColor = math.Vec3.One();
         this.Metalness = metalness;
         this.Roughness = roughness;
     }
@@ -330,6 +347,9 @@ export class Scene extend Group {
     // One-based active light index. Zero disables the shadow coverage overlay.
     var ShadowDebug = 0;
     var Background: Array<number> = [];
+    var BackgroundMap: render.Texture;
+    var BackgroundRotation = 0;
+    var BackgroundIntensity = 1;
     var Environment: render.Texture;
     var EnvironmentIntensity = 1;
     var EnvironmentRotation = 0;
@@ -608,9 +628,11 @@ def ImportMaterial(assets: gltf.Assets, data: object) {
         m.Color = math.Vec3.Create(Srgb(factor[0] as number),Srgb(factor[1] as number),Srgb(factor[2] as number));
         m.Opacity = factor[3] as number;
     }
-    m.UV1Mask = assets.TexCoord(p,"baseColorTexture")+2*assets.TexCoord(p,"metallicRoughnessTexture")
-              + 4*assets.TexCoord(data,"normalTexture")+8*assets.TexCoord(data,"occlusionTexture")
-              + 16*assets.TexCoord(data,"emissiveTexture");
+    assets.Transform(p,"baseColorTexture",m.UV,0);
+    assets.Transform(p,"metallicRoughnessTexture",m.UV,1);
+    assets.Transform(data,"normalTexture",m.UV,2);
+    assets.Transform(data,"occlusionTexture",m.UV,3);
+    assets.Transform(data,"emissiveTexture",m.UV,4);
     m.Map = assets.Texture(p,"baseColorTexture");
     m.Metalness = gltf.Number(p,"metallicFactor",1);
     m.Roughness = gltf.Number(p,"roughnessFactor",1);
@@ -621,6 +643,23 @@ def ImportMaterial(assets: gltf.Assets, data: object) {
     m.OcclusionStrength = gltf.Number(gltf.Object(data,"occlusionTexture"),"strength",1);
     if (m.OcclusionMap == null) { m.OcclusionStrength = 0; }
     var ext = gltf.Object(data,"extensions");
+    var coat = gltf.Object(ext,"KHR_materials_clearcoat");
+    m.Clearcoat = gltf.Number(coat,"clearcoatFactor");
+    m.ClearcoatRoughness = gltf.Number(coat,"clearcoatRoughnessFactor");
+    m.IOR = gltf.Number(gltf.Object(ext,"KHR_materials_ior"),"ior",1.5);
+    var transmission = gltf.Object(ext,"KHR_materials_transmission");
+    m.Transmission = gltf.Number(transmission,"transmissionFactor");
+    var volume = gltf.Object(ext,"KHR_materials_volume");
+    m.Thickness = gltf.Number(volume,"thicknessFactor");
+    m.AttenuationDistance = gltf.Number(volume,"attenuationDistance");
+    m.AttenuationColor = gltf.Vector(volume,"attenuationColor",math.Vec3.One());
+    if (!(json.GetOrDefault(coat,"clearcoatTexture") is null) ||
+        !(json.GetOrDefault(coat,"clearcoatRoughnessTexture") is null) ||
+        !(json.GetOrDefault(coat,"clearcoatNormalTexture") is null) ||
+        !(json.GetOrDefault(transmission,"transmissionTexture") is null) ||
+        !(json.GetOrDefault(volume,"thicknessTexture") is null)) {
+        assets.Warn("Clearcoat, transmission and volume textures are ignored. Only factors are applied.");
+    }
     var glow = gltf.Object(ext,"KHR_materials_emissive_strength");
     m.Emissive = gltf.Vector(data,"emissiveFactor",math.Vec3.Zero()).Scale(gltf.Number(glow,"emissiveStrength",1));
     m.EmissiveMap = assets.Texture(data,"emissiveTexture");
@@ -819,7 +858,91 @@ export def LoadGltf(device: render.Device, path: string, sceneIndex = -1) {
     return ImportGltf(device,render.GltfDocument.Load(path),sceneIndex);
 }
 
+// The worker reads the document and builds CPU meshes. Poll runs on the device thread.
+// A budget unit uploads one shared shape (including morph data) or one texture.
+export class GltfRequest {
+    var Progress = 0;
+    var OnProgress: Array<(number)->void> = [];
+    var Cancelled = false;
+    var Done = false;
+    var Result: GltfModel;
+    private var job: render.GltfLoad;
+    private var assets: gltf.Assets;
+    private var device: render.Device;
+    private var index: number;
+    private var cursor: number;
+    private var shapes: number;
+    private var total: number;
+
+    def GltfRequest(device: render.Device, path: string, sceneIndex = -1) {
+        this.device = device;
+        this.index = sceneIndex;
+        this.job = render.GltfDocument.LoadAsync(path);
+    }
+
+    private def Notify(value: number) {
+        if (value<=this.Progress) { return; }
+        this.Progress = value;
+        for (var i=0; i<this.OnProgress.Length; i+=1) { this.OnProgress[i](value); }
+    }
+
+    private def Release() {
+        if (this.assets!=null) {
+            this.assets.Release();
+            this.assets = null;
+        }
+    }
+
+    def Cancel() {
+        if (this.Done) { return; }
+        this.Cancelled = true;
+        this.Done = true;
+        this.job.Cancel();
+        this.Release();
+    }
+
+    def Poll(budget = 1) {
+        if (this.Done) { return true; }
+        if (budget<1 || budget!=math.Floor(budget)) { throw Error("expected positive upload budget"); }
+        try {
+            if (this.assets==null) {
+                if (!this.job.IsReady()) {
+                    this.Notify(0.5*this.job.Progress);
+                    return this.Done;
+                }
+                this.assets = gltf.Assets(this.device,this.job.Take(),this.index);
+                this.shapes = gltf.List(this.assets.Root,"meshes").Length;
+                this.total = this.shapes+gltf.List(this.assets.Root,"textures").Length;
+                this.Notify(0.5);
+            }
+            for (var i=0; i<budget && this.cursor<this.total && !this.Done; i+=1) {
+                if (this.cursor<this.shapes) {
+                    this.assets.GetShape(this.cursor).Geometry.Upload(this.device);
+                } else { this.assets.UploadTexture(this.cursor-this.shapes); }
+                this.cursor += 1;
+                this.Notify(0.5+0.5*this.cursor/(this.total+1));
+            }
+            if (!this.Done && this.cursor==this.total) {
+                this.Result = Importer(this.assets).Model;
+                this.Release();
+                this.Done = true;
+                this.Notify(1);
+            }
+            return this.Done;
+        } catch (err) {
+            this.Done = true;
+            this.Release();
+            throw err;
+        }
+    }
+}
+
+export def LoadGltfAsync(device: render.Device, path: string, sceneIndex = -1) {
+    return GltfRequest(device,path,sceneIndex);
+}
+
 class DrawItem {
+    var Glass: bool;
     var Caster: bool;
     var Bounds: spatial.Bounds;
     var Item: Mesh;
@@ -827,7 +950,9 @@ class DrawItem {
     var Receive: bool;
     var Z: number;
     def DrawItem(item: Mesh, world: math.Mat4, receive: bool, caster: bool) {
-        this.Caster = caster && item.Surface.AlphaMode!="BLEND";
+        this.Glass = item.Surface is StandardMaterial && !item.Surface.Unlit &&
+                     (item.Surface as StandardMaterial).Transmission>0;
+        this.Caster = !this.Glass && caster && item.Surface.AlphaMode!="BLEND";
         if (item.FrustumCulled) { this.Bounds = item.BoundsAt(world); }
         this.Item = item; this.World = world; this.Receive = receive;
     }
@@ -836,11 +961,14 @@ class DrawItem {
 var renderSerial = 0;
 
 export class Renderer {
+    private var glass: Array<DrawItem> = [];
     private var queue: Array<DrawItem> = [];
     var WorldUpdates: number;
     var Culled: number;
     var ShadowCulled: number;
     private var view: math.Mat4;
+    private var uvRows: render.Uniform;
+    private var layers: render.Uniform;
     private var flags: render.Uniform;
     private var basic: lighting.SurfacePass;
     private var deform: render.Uniform;
@@ -864,6 +992,7 @@ export class Renderer {
     private var matrix: ByteBuffer;
     private var settings: render.Uniform;
     private var effects: lighting.Lighting;
+    private var snapshot: render.Texture;
     private var composer: post.Composer;
     private var oldMVP: render.Uniform;
     private var oldDepth: render.Uniform;
@@ -892,6 +1021,8 @@ export class Renderer {
         this.oldBones = render.Uniform.Create(device,"s_rkOldBones","Sampler");
         this.velocity = render.Uniform.Create(device,"u_rkVelocity","Vec4");
         this.shadows = shadow.System(device,shaders);
+        this.uvRows = render.Uniform.Create(device,"u_rkUV","Vec4",10);
+        this.layers = render.Uniform.Create(device,"u_rkLayers","Vec4",3);
         this.flags = render.Uniform.Create(device,"u_rkFlags","Vec4");
         this.normal = render.Uniform.Create(device, "u_rkNormal", "Mat4");
         this.color = render.Uniform.Create(device, "u_rkColor", "Vec4");
@@ -987,7 +1118,8 @@ export class Renderer {
         this.BindDeformation(mesh,world);
         world.WriteToBuffer(this.matrix);
         d.SetTransform(this.matrix);
-        d.SetUniform(this.flags,[cutoff,winding,receiver,mat.UV1Mask]);
+        d.SetUniform(this.flags,[cutoff,winding,receiver,0]);
+        d.SetUniform(this.uvRows,mat.UV);
         d.SetUniform(this.color,[c.X,c.Y,c.Z,mat.Opacity]);
         d.SetTexture(0,this.sampler,map);
         if (depth) {
@@ -1016,6 +1148,14 @@ export class Renderer {
         if (mat is StandardMaterial && !mat.Unlit) {
             var pbr = mat as StandardMaterial;
             var strength = pbr.NormalScale;
+            var tint = pbr.AttenuationColor;
+            var screen = 0;
+            if (pbr.Transmission>0 && mesh.Geometry.MorphCount==0 && this.snapshot!=null) {
+                screen = 1;
+                d.SetTexture(7,this.deltas,this.snapshot);
+            }
+            d.SetUniform(this.layers,[pbr.Clearcoat,pbr.ClearcoatRoughness,pbr.Transmission,pbr.IOR,
+                tint.X,tint.Y,tint.Z,pbr.AttenuationDistance,pbr.Thickness,screen,0,0]);
             if (pbr.NormalMap == null) { strength = 0; }
             d.SetUniform(this.surface,[pbr.Metalness,pbr.Emission,pbr.Roughness,strength]);
             this.effects.BindStandard(this.white,pbr.OrmMap,pbr.NormalMap,pbr.OcclusionMap,
@@ -1062,7 +1202,8 @@ export class Renderer {
                 var j = this.queue.Length;
                 while (j>0 && this.queue[j-1].Z>draw.Z) { j -= 1; }
                 this.queue.Insert(j,draw);
-            } else { this.DrawMesh(draw.Item,draw.World,depth,draw.Receive); }
+            } else if (!depth && draw.Glass) { this.glass.Add(draw); }
+            else { this.DrawMesh(draw.Item,draw.World,depth,draw.Receive); }
         }
     }
 
@@ -1115,10 +1256,6 @@ export class Renderer {
         this.effects.PrepareEnvironment(scene.Environment);
         var projection = camera.Projection(aspect,this.homogeneous);
         renderSerial += 1;
-        if (this.composer.Prepare(scene.Post,camera,projection,target,w,h,renderSerial)) {
-            linear = 1;
-            destination = this.composer.Scene.Target;
-        }
         var eye = camera.Position;
         var perspective = 1;
         if (camera.OrthoHeight > 0) {
@@ -1135,6 +1272,16 @@ export class Renderer {
         this.WorldUpdates = 0;
         var items: Array<DrawItem> = [];
         this.Collect(scene,null,camera,aspect,items,true,true);
+        var refract = false;
+        for (var i=0; i<items.Length; i+=1) {
+            if (items[i].Glass) { refract = true; break; }
+        }
+        var chain = scene.Post;
+        if (refract && !chain.Enabled) { chain = post.Chain(); }
+        if (this.composer.Prepare(chain,camera,projection,target,w,h,renderSerial,refract)) {
+            linear = 1;
+            destination = this.composer.Scene.Target;
+        }
         this.LightCount = this.shadows.Count;
         this.ShadowPasses = this.shadows.Prepare();
         this.DroppedShadows = this.shadows.Dropped;
@@ -1146,24 +1293,94 @@ export class Renderer {
         var frustum = spatial.Frustum(projection.Mul(this.view),this.homogeneous);
         if (this.composer.NeedGeometry) { this.GeometryPass(items,frustum,1); }
         if (this.composer.NeedMotion) { this.GeometryPass(items,frustum,2); }
-        d.BeginPass(destination, {Color: scene.Background, Depth: 1});
+        var settings: Array<number> = [linear,scene.EnvironmentIntensity,scene.EnvironmentRotation/math.Tau,hasEnvironment];
+        var cameraEye: Array<number> = [eye.X,eye.Y,eye.Z,perspective];
         try {
-            this.shadows.Bind(camera,scene.ShadowDebug);
-            d.SetViewTransform(this.view,this.composer.Projection);
-            d.SetUniform(this.settings,[linear,scene.EnvironmentIntensity,scene.EnvironmentRotation/math.Tau,hasEnvironment]);
-            d.SetUniform(this.eye, [eye.X,eye.Y,eye.Z,perspective]);
-            this.Submit(items,frustum,false);
-            for (var i=0; i<this.queue.Length; i+=1) {
-                var draw = this.queue[i];
-                this.DrawMesh(draw.Item,draw.World,false,draw.Receive);
+            d.BeginPass(destination, {Color: scene.Background, Depth: 1});
+            try {
+                d.SetViewTransform(this.view,this.composer.Projection);
+                this.effects.Sky(scene.BackgroundMap,scene.BackgroundRotation,scene.BackgroundIntensity,linear);
+                this.shadows.Bind(camera,scene.ShadowDebug);
+                d.SetUniform(this.settings,settings);
+                d.SetUniform(this.eye,cameraEye);
+                this.Submit(items,frustum,false);
+            } finally { d.EndPass(); }
+            if (this.glass.Length>0 || this.queue.Length>0) {
+                if (refract) { this.snapshot = this.composer.Snapshot(); }
+                d.BeginPass(destination);
+                try {
+                    d.SetViewTransform(this.view,this.composer.Projection);
+                    this.shadows.Bind(camera,scene.ShadowDebug);
+                    d.SetUniform(this.settings,settings);
+                    d.SetUniform(this.eye,cameraEye);
+                    for (var i=0; i<this.glass.Length; i+=1) {
+                        var draw = this.glass[i];
+                        this.DrawMesh(draw.Item,draw.World,false,draw.Receive);
+                    }
+                    for (var i=0; i<this.queue.Length; i+=1) {
+                        var draw = this.queue[i];
+                        this.DrawMesh(draw.Item,draw.World,false,draw.Receive);
+                    }
+                } finally { d.EndPass(); }
             }
         } finally {
+            this.snapshot = null;
+            this.glass.SetLength(0);
             this.queue.SetLength(0);
-            d.EndPass();
         }
         if (linear == 1) {
             this.composer.Resolve(this.view,renderSerial);
         }
+    }
+}
+
+// Capture from a fixed world position inside a frame. Hide the reflective object while capturing.
+export class ReflectionProbe {
+    var Texture: render.Texture;
+    var Position: math.Vec3;
+    var Near = 0.05;
+    var Far = 500;
+    private var faces: Array<render.RenderTarget> = [];
+
+    def ReflectionProbe(device: render.Device, size = 256) {
+        this.Position = math.Vec3.Zero();
+        this.Texture = render.Texture.CreateCube(device,size,"RGBA16F");
+        for (var i=0; i<6; i+=1) {
+            this.faces.Add(render.RenderTarget.CreateCubeFace(device,this.Texture,i,true));
+        }
+    }
+
+    def Capture(renderer: Renderer, scene: Scene) {
+        if (scene.Environment==this.Texture || scene.BackgroundMap==this.Texture) {
+            throw Error("cannot sample the active reflection probe");
+        }
+        var camera = PerspectiveCamera(90,this.Near,this.Far);
+        camera.Position = this.Position;
+        var x = math.Vec3.UnitX();
+        var y = math.Vec3.UnitY();
+        var z = math.Vec3.UnitZ();
+        var axes: Array<math.Vec3> = [x,x.Scale(-1),y,y.Scale(-1),z.Scale(-1),z];
+        var chain = scene.Post;
+        scene.Post = post.Chain();
+        scene.Post.Output = "linear";
+        try {
+            for (var i=0; i<6; i+=1) {
+                camera.Up = y;
+                if (i==2) { camera.Up = z; }
+                if (i==3) { camera.Up = z.Scale(-1); }
+                camera.Target = this.Position.Add(axes[i]);
+                renderer.Render(scene,camera,this.faces[i]);
+            }
+        } finally {
+            scene.Post = chain;
+            renderer.InvalidateEnvironment();
+        }
+    }
+
+    def Dispose() {
+        for (var i=0; i<this.faces.Length; i+=1) { this.faces[i].Dispose(); }
+        this.faces.SetLength(0);
+        this.Texture.Dispose();
     }
 }
 

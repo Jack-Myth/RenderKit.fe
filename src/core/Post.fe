@@ -166,12 +166,12 @@ export class Composer {
     }
 
     def Prepare(chain: Chain, camera: cam.Camera, projection: math.Mat4, target: render.RenderTarget,
-                w: number, h: number, frame: number) {
+                w: number, h: number, frame: number, force = false) {
         this.NeedGeometry = false;
         this.NeedMotion = false;
         this.temporal = false;
         this.Projection = projection;
-        if (!chain.Enabled || (chain.Passes.Length==0 && chain.Output=="color" && chain.Scale==1)) {
+        if (!force && (!chain.Enabled || (chain.Passes.Length==0 && chain.Output=="color" && chain.Scale==1))) {
             this.Release();
             return false;
         }
@@ -336,6 +336,12 @@ export class Composer {
             this.Draw(e.Kind,input,dest.Target,[e.Exposure,e.Strength,0,0],[0,0,0,0]);
         }
         return dest.Texture;
+    }
+
+    def Snapshot() {
+        var buffer = this.Next(this.Scene.Texture);
+        this.Draw("Linear",this.Scene.Texture,buffer.Target,[0,0,0,0],[0,0,0,0]);
+        return buffer.Texture;
     }
 
     def Resolve(view: math.Mat4, frame: number) {

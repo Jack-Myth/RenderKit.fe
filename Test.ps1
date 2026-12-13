@@ -2,7 +2,8 @@
 param(
     [ValidateSet('d3d11', 'd3d12', 'noop')]
     [string[]] $Backend = @('d3d11', 'd3d12', 'noop'),
-    [string] $Feather = $env:FEATHER_EXE
+    [string] $Feather = $env:FEATHER_EXE,
+    [string] $CodecDirectory = $env:FEATHER_RENDER_CODECS
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,8 +13,15 @@ if (!$Feather) {
 }
 $exe = (Get-Command -Name $Feather -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $driver = $env:SDL_VIDEO_DRIVER
+$codecs = $env:FEATHER_RENDER_CODECS
 Push-Location -LiteralPath $PSScriptRoot
 try {
+    if ($CodecDirectory) {
+        $env:FEATHER_RENDER_CODECS = (Resolve-Path -LiteralPath $CodecDirectory).Path
+        Write-Host 'Testing Draco and KTX2 decoders'
+    } else {
+        Write-Host 'Testing missing decoder diagnostics. Pass -CodecDirectory to test Draco and KTX2 decoding.'
+    }
     $tests = @(Get-ChildItem -LiteralPath tests -Filter '*Tests.fe' -File | Sort-Object Name)
     if (!$tests.Count) { throw 'No RenderKit tests found' }
     $passed = 0
@@ -34,5 +42,6 @@ try {
     Write-Host "$passed RenderKit suites passed"
 } finally {
     $env:SDL_VIDEO_DRIVER = $driver
+    $env:FEATHER_RENDER_CODECS = $codecs
     Pop-Location
 }
