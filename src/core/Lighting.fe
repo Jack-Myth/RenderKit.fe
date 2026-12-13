@@ -1,0 +1,245 @@
+import render;
+import math;
+import os;
+import stdio;
+import geo from "./Geometry";
+
+export def RequireBackend(b: string) {
+    if (os.Platform() != "windows" || (b != "d3d11" && b != "d3d12" && b != "noop")) {
+        throw Error("RenderKit requires Windows Direct3D 11 or 12");
+    }
+}
+
+export def Source(directory: string, name: string) {
+    return stdio.IO.ReadAllText(stdio.Paths.Join(directory,name+".hlsl"));
+}
+
+export def Surface(device: render.Device, directory: string, pixel: string) {
+    var prefix = Source(directory,"Coverage")+"\n";
+    if (pixel != "Depth") { prefix += Source(directory,"Shadow")+"\n"; }
+    return SurfacePass(device,Source(directory,"Mesh"),prefix+Source(directory,pixel),pixel == "Depth",pixel);
+}
+
+// Static, skinned and instanced signatures, each shared by the opaque and blended pipelines.
+export class SurfacePass {
+    private var device: render.Device;
+    private var vertex: string;
+    private var pixel: string;
+    private var label: string;
+    private var depth: bool;
+    private var opaque: Array<render.Pipeline> = [];
+    private var transparent: Array<render.Pipeline> = [];
+
+    def SurfacePass(device: render.Device, vertex: string, pixel: string, depth = false, label = "ShaderMaterial") {
+        this.device = device;
+        this.vertex = vertex;
+        this.label = label;
+        this.depth = depth;
+        this.pixel = pixel;
+        this.opaque.SetLength(3);
+        this.transparent.SetLength(3);
+    }
+
+    def Prepare(skin: bool, instanced = false) {
+        var slot = 0;
+        if (skin) { slot = 1; }
+        if (instanced) { slot = 2; }
+        if (this.opaque[slot] == null) {
+            var d = this.device;
+            var vs = this.vertex;
+            if (skin) { vs = "#define RK_SKIN 1\n"+vs; }
+            var ps = this.pixel;
+            if (instanced) {
+                vs = "#define RK_INSTANCE 1\n"+vs;
+                ps = "#define RK_INSTANCE 1\n"+ps;
+            }
+            var shader: render.Shader;
+            try { shader = render.Shader.CreateHlsl(d,vs,ps); }
+            catch (e) { throw Error(this.label+" - "+e.message); }
+            var write = !this.depth;
+            this.opaque[slot] = render.Pipeline.Create(d,{Shader:shader,Cull:"none",DepthTest:"less",ColorWrite:write,AlphaWrite:write});
+            if (write) {
+                this.transparent[slot] = render.Pipeline.Create(d,{Shader:shader,Cull:"none",Blend:"alpha",DepthWrite:false});
+            }
+        }
+        return slot;
+    }
+
+    def Bind(skin: bool, blend: bool, instanced = false) {
+        var slot = this.Prepare(skin,instanced);
+        if (blend) { this.device.SetPipeline(this.transparent[slot]); }
+        else { this.device.SetPipeline(this.opaque[slot]); }
+    }
+}
+
+def ScreenPass(d: render.Device, directory: string, name: string) {
+    var shader = render.Shader.CreateHlsl(d,Source(directory,"Screen"),Source(directory,name));
+    return render.Pipeline.Create(d,{Shader:shader,Cull:"none",DepthTest:"none",DepthWrite:false});
+}
+
+class Buffer {
+    var Target: render.RenderTarget;
+    var Texture: render.Texture;
+
+    def Buffer(device: render.Device, w: number, h: number, depth = false) {
+        this.Target = render.RenderTarget.Create(device,w,h,"RGBA16F",depth);
+        this.Texture = this.Target.GetColorTexture();
+    }
+
+    def Dispose() {
+        this.Texture.Dispose();
+        this.Target.Dispose();
+    }
+}
+
+// Shared by a renderer. Allocate only the passes required by this scene.
+export class Lighting {
+    private var device: render.Device;
+    private var directory: string;
+    private var quad: geo.Geometry;
+    private var bake: render.Pipeline;
+    private var standard: SurfacePass;
+    private var occlusion: render.Uniform;
+    private var emissive: render.Uniform;
+    private var emission: render.Uniform;
+    private var blur: render.Pipeline;
+    private var composite: render.Pipeline;
+    private var source: render.Uniform;
+    private var environment: render.Uniform;
+    private var orm: render.Uniform;
+    private var normals: render.Uniform;
+    private var filter: render.Uniform;
+    private var output: render.Uniform;
+    private var nearGlow: render.Uniform;
+    private var farGlow: render.Uniform;
+    private var cached: render.Texture;
+    private var atlas: Buffer;
+    private var scene: Buffer;
+    private var levels: Array<Buffer> = [];
+
+    def Lighting(device: render.Device, directory: string) {
+        this.device = device;
+        this.directory = directory;
+        this.quad = geo.Plane(2,2);
+        this.standard = Surface(device,directory,"Standard");
+        this.source = render.Uniform.Create(device,"s_rkSource","Sampler");
+        this.environment = render.Uniform.Create(device,"s_rkAtlas","Sampler");
+        this.occlusion = render.Uniform.Create(device,"s_rkOcclusion","Sampler");
+        this.emissive = render.Uniform.Create(device,"s_rkEmissive","Sampler");
+        this.emission = render.Uniform.Create(device,"u_rkEmission","Vec4");
+        this.orm = render.Uniform.Create(device,"s_rkOrm","Sampler");
+        this.normals = render.Uniform.Create(device,"s_rkNormals","Sampler");
+        this.filter = render.Uniform.Create(device,"u_rkFilter","Vec4");
+        this.output = render.Uniform.Create(device,"u_rkOutput","Vec4");
+        this.nearGlow = render.Uniform.Create(device,"s_rkNear","Sampler");
+        this.farGlow = render.Uniform.Create(device,"s_rkFar","Sampler");
+    }
+
+    private def Screen(pipeline: render.Pipeline, input: render.Texture) {
+        this.device.SetPipeline(pipeline);
+        this.device.SetTexture(0,this.source,input);
+        this.quad.Bind(this.device);
+    }
+
+    def InvalidateEnvironment() { this.cached = null; }
+
+    def PrepareEnvironment(texture: render.Texture) {
+        if (texture == null) {
+            this.cached = null;
+            return;
+        }
+        if (texture.IsDisposed() || texture.Format != "RGBA16F") {
+            throw Error("expected a live RGBA16F environment texture");
+        }
+        if (texture == this.cached) { return; }
+        if (this.bake == null) { this.bake = ScreenPass(this.device,this.directory,"Environment"); }
+        if (this.atlas == null) { this.atlas = Buffer(this.device,384,192*8); }
+        this.device.BeginPass(this.atlas.Target);
+        try {
+            this.Screen(this.bake,texture);
+            this.device.Draw();
+            this.cached = texture;
+        } finally { this.device.EndPass(); }
+    }
+
+    def BindStandard(white: render.Texture, orm: render.Texture, normals: render.Texture,
+                     occlusion: render.Texture, emissive: render.Texture, emission: math.Vec3,
+                     strength: number, blend: bool, skin: bool, instanced: bool) {
+        var env = white;
+        if (this.cached != null) { env = this.atlas.Texture; }
+        if (orm == null) { orm = white; }
+        if (normals == null) { normals = white; }
+        if (occlusion == null) { occlusion = orm; }
+        if (emissive == null) { emissive = white; }
+        this.standard.Bind(skin,blend,instanced);
+        this.device.SetTexture(4,this.occlusion,occlusion);
+        this.device.SetTexture(5,this.emissive,emissive);
+        this.device.SetUniform(this.emission,[emission.X,emission.Y,emission.Z,strength]);
+        this.device.SetTexture(1,this.environment,env);
+        this.device.SetTexture(2,this.orm,orm);
+        this.device.SetTexture(3,this.normals,normals);
+    }
+
+    private def Pair(w: number, h: number, factor: number) {
+        var width = math.Max(1,math.Ceil(w/factor));
+        var height = math.Max(1,math.Ceil(h/factor));
+        this.levels.Add(Buffer(this.device,width,height));
+        this.levels.Add(Buffer(this.device,width,height));
+    }
+
+    private def ClearLevels() {
+        while (this.levels.Length > 0) { this.levels.Pop().Dispose(); }
+    }
+
+    def Prepare(w: number, h: number, bloom: number) {
+        if (this.composite == null) { this.composite = ScreenPass(this.device,this.directory,"Composite"); }
+        if (this.scene == null || this.scene.Target.Width != w || this.scene.Target.Height != h) {
+            var replacement = Buffer(this.device,w,h,true);
+            if (this.scene != null) { this.scene.Dispose(); }
+            this.scene = replacement;
+            this.ClearLevels();
+        }
+        if (bloom > 0 && this.levels.Length != 6) {
+            if (this.blur == null) { this.blur = ScreenPass(this.device,this.directory,"Bloom"); }
+            this.ClearLevels();
+            this.Pair(w,h,2);
+            this.Pair(w,h,4);
+            this.Pair(w,h,8);
+        }
+        return this.scene.Target;
+    }
+
+    private def Blur(input: render.Texture, index: number, dx: number, dy: number, threshold: number) {
+        var buffer = this.levels[index];
+        this.device.BeginPass(buffer.Target);
+        try {
+            this.Screen(this.blur,input);
+            this.device.SetUniform(this.filter,[dx,dy,threshold,math.Max(0.001,threshold*0.4)]);
+            this.device.Draw();
+        } finally { this.device.EndPass(); }
+        return buffer.Texture;
+    }
+
+    def Resolve(target: render.RenderTarget, exposure: number, bloom: number, threshold: number) {
+        var input = this.scene.Texture;
+        var narrow = input;
+        var wide = input;
+        if (bloom > 0) {
+            for (var i=0; i<6; i+=2) {
+                var temp = this.Blur(wide,i,1/wide.Width,0,threshold);
+                wide = this.Blur(temp,i+1,0,1/temp.Height,-1);
+                if (i == 0) { narrow = wide; }
+                threshold = -1;
+            }
+        }
+        var d = this.device;
+        d.BeginPass(target);
+        try {
+            this.Screen(this.composite,input);
+            d.SetTexture(1,this.nearGlow,narrow);
+            d.SetTexture(2,this.farGlow,wide);
+            d.SetUniform(this.output,[exposure,bloom,1/input.Width,1/input.Height]);
+            d.Draw();
+        } finally { d.EndPass(); }
+    }
+}

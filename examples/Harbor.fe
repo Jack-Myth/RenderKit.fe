@@ -1,0 +1,63 @@
+import rk from "../src/RenderKit";
+import math;
+import render;
+import os;
+
+def main() {
+    var args = os.Args();
+    var app = rk.Application(1200,760,"RenderKit   /   Harbor     S  Shadows     P  Soft edges     L  Move sun     A  Pause boat","d3d11");
+    try {
+        var scene = rk.Scene();
+        var sun = rk.DirectionalLight();
+        scene.Add(sun);
+        scene.Hdr = true;
+        scene.Bloom = 0.13;
+        sun.Intensity = 3;
+        scene.Environment = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
+        scene.EnvironmentIntensity = 0.6;
+        var harbor = rk.LoadGltf(app.Device,"examples/Harbor.glb");
+        scene.Add(harbor);
+        harbor.Mixer.Play(harbor.Animations[0]);
+        var floor = rk.Mesh(rk.PlaneGeometry(60,60),rk.StandardMaterial(0.57,0.77,0.85));
+        floor.Rotation = math.Vec3.Create(-math.Pi/2,0,0);
+        floor.Position = math.Vec3.Create(0,-0.52,0);
+        floor.CastShadow = false;
+        scene.Add(floor);
+        var shadow = rk.Shadow();
+        shadow.Size = 10;
+        shadow.Center = math.Vec3.Create(0,1.6,0);
+        shadow.Depth = 16;
+        shadow.Radius = 3;
+        sun.Shadow = shadow;
+        var camera = rk.OrthographicCamera(7.6);
+        camera.Position = math.Vec3.Create(5.2,6.6,10);
+        camera.Target = math.Vec3.Create(0,1.7,0);
+        var controls = rk.OrbitControls(camera);
+        var angle = -0.97;
+        var moving = false;
+        var capture = args.Length == 2 && args[0] == "capture";
+        while (capture || app.Poll(controls)) {
+            if (app.WasPressed("S")) {
+                if (sun.Shadow == null) { sun.Shadow = shadow; }
+                else { sun.Shadow = null; }
+            }
+            if (app.WasPressed("P")) { shadow.Radius = 3-shadow.Radius; }
+            if (app.WasPressed("L")) { moving = !moving; }
+            if (app.WasPressed("A")) { harbor.Mixer.Paused = !harbor.Mixer.Paused; }
+            harbor.Mixer.Update(app.DeltaTime);
+            if (moving) { angle += app.DeltaTime*0.65; }
+            sun.Direction = math.Vec3.Create(-math.Sin(angle),-1,-math.Cos(angle));
+            if (capture) {
+                harbor.Mixer.Seek(0);
+                var target = render.RenderTarget.Create(app.Device,2400,1520);
+                app.Device.BeginFrame();
+                try { app.Graphics.Render(scene,camera,target); }
+                finally { app.Device.EndFrame(); }
+                target.ReadImage().SampleRect(0,0,2400,1520,1200,760).SavePng(args[1]);
+                target.Dispose();
+                break;
+            }
+            app.Render(scene,camera);
+        }
+    } finally { app.Close(); }
+}

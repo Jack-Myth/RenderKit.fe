@@ -1,0 +1,75 @@
+// Binary glTF output shared by the example generators.
+import math;
+import stdio;
+import json;
+import text;
+
+export class Writer {
+    var views: Array = [];
+    var accessors: Array = [];
+    private var chunks: Array<ByteBuffer> = [];
+    private var size = 0;
+    private var tracks: Array = [];
+    private var channels: Array = [];
+
+    def Align(n: number) { return math.Ceil(n/4)*4; }
+
+    def Chunk(bytes: ByteBuffer, stride = 0) {
+        var view = {buffer:0,byteOffset:this.size,byteLength:bytes.Length};
+        if (stride > 0) { view.byteStride = stride; }
+        this.views.Add(view);
+        this.chunks.Add(bytes);
+        this.size += this.Align(bytes.Length);
+        return this.views.Length-1;
+    }
+
+    def Floats(kind: string, width: number, values: Array<number>) {
+        var bytes = ByteBuffer(values.Length*4);
+        var writer = stdio.IO.ByteBufferView.New(bytes);
+        for (var i=0; i<values.Length; i+=1) { writer.SetFloat32(i*4,values[i]); }
+        var entry = {bufferView:this.Chunk(bytes),componentType:5126,type:kind,count:values.Length/width};
+        if (width == 1 || width == 3) {
+            var low = values.Slice(0,width);
+            var high = values.Slice(0,width);
+            for (var i=width; i<values.Length; i+=1) {
+                var k = i%width;
+                low[k] = math.Min(low[k],values[i]);
+                high[k] = math.Max(high[k],values[i]);
+            }
+            entry.min = low;
+            entry.max = high;
+        }
+        this.accessors.Add(entry);
+        return this.accessors.Length-1;
+    }
+
+    def Animate(node: number, path: string, time: number, data: number, mode = "LINEAR") {
+        this.channels.Add({sampler:this.tracks.Length,target:{node:node,path:path}});
+        this.tracks.Add({input:time,output:data,interpolation:mode});
+    }
+
+
+    def Save(root: object, path: string, clip: string) {
+        root.animations = [{name:clip,channels:this.channels,samplers:this.tracks}];
+        root.buffers = [{byteLength:this.size}];
+        root.accessors = this.accessors;
+        root.bufferViews = this.views;
+        var str = json.Stringify(root);
+        var bytes = text.Encode(str,text.UTF8);
+        var padding = this.Align(bytes.Length)-bytes.Length;
+        if (padding>0) {
+            for (var i=0; i<padding; i+=1) { str += " "; }
+            bytes = text.Encode(str,text.UTF8);
+        }
+        var output = ByteBuffer(28+this.size+bytes.Length);
+        var writer = stdio.IO.ByteBufferView.New(output);
+        writer.SetUInt32(0,1179937895); writer.SetUInt32(4,2); writer.SetUInt32(8,output.Length);
+        writer.SetUInt32(12,bytes.Length); writer.SetUInt32(16,1313821514);
+        output.CopyFrom(bytes,20);
+        writer.SetUInt32(20+bytes.Length,this.size); writer.SetUInt32(24+bytes.Length,5130562);
+        for (var i=0; i<this.chunks.Length; i+=1) {
+            output.CopyFrom(this.chunks[i],28+bytes.Length+((this.views[i] as object).byteOffset as number));
+        }
+        if (!stdio.IO.WriteAllBytes(path,output)) { throw Error("could not save GLB"); }
+    }
+}

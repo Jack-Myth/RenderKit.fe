@@ -1,0 +1,220 @@
+{
+  "asset": {
+    "version": "2.0"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    },
+    {
+      "nodes": [
+        1
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "translation": [
+        9,
+        1,
+        0
+      ],
+      "children": [
+        2
+      ]
+    },
+    {
+      "name": "other"
+    },
+    {
+      "translation": [
+        1,
+        0,
+        0
+      ]
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 264,
+      "uri": "data:application/octet-stream;base64,AACAPwAAQEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAgD8AAIA/AACAPwAAAEAAAEBAAACAQAAAgD8AAAAAAAAAAAAAQEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 8
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 8,
+      "byteLength": 72
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 80,
+      "byteLength": 32
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 112,
+      "byteLength": 24
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 136,
+      "byteLength": 24
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 160,
+      "byteLength": 8
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 168,
+      "byteLength": 96
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "type": "SCALAR",
+      "count": 2,
+      "componentType": 5126,
+      "min": [
+        1
+      ],
+      "max": [
+        3
+      ]
+    },
+    {
+      "bufferView": 1,
+      "type": "VEC3",
+      "count": 6,
+      "componentType": 5126
+    },
+    {
+      "bufferView": 2,
+      "type": "VEC4",
+      "count": 2,
+      "componentType": 5126
+    },
+    {
+      "bufferView": 3,
+      "type": "VEC3",
+      "count": 2,
+      "componentType": 5126
+    },
+    {
+      "bufferView": 4,
+      "type": "VEC3",
+      "count": 2,
+      "componentType": 5126
+    },
+    {
+      "bufferView": 5,
+      "type": "SCALAR",
+      "count": 2,
+      "componentType": 5126,
+      "min": [
+        0
+      ],
+      "max": [
+        2
+      ]
+    },
+    {
+      "bufferView": 6,
+      "type": "VEC4",
+      "count": 6,
+      "componentType": 5126
+    }
+  ],
+  "animations": [
+    {
+      "name": "Turn",
+      "samplers": [
+        {
+          "input": 0,
+          "output": 1,
+          "interpolation": "CUBICSPLINE"
+        },
+        {
+          "input": 0,
+          "output": 2
+        },
+        {
+          "input": 5,
+          "output": 3,
+          "interpolation": "STEP"
+        }
+      ],
+      "channels": [
+        {
+          "sampler": 0,
+          "target": {
+            "node": 0,
+            "path": "translation"
+          }
+        },
+        {
+          "sampler": 1,
+          "target": {
+            "node": 0,
+            "path": "rotation"
+          }
+        },
+        {
+          "sampler": 2,
+          "target": {
+            "node": 0,
+            "path": "scale"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Slide",
+      "samplers": [
+        {
+          "input": 5,
+          "output": 4
+        }
+      ],
+      "channels": [
+        {
+          "sampler": 0,
+          "target": {
+            "node": 0,
+            "path": "translation"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Spin",
+      "samplers": [
+        {
+          "input": 5,
+          "output": 6,
+          "interpolation": "CUBICSPLINE"
+        }
+      ],
+      "channels": [
+        {
+          "sampler": 0,
+          "target": {
+            "node": 0,
+            "path": "rotation"
+          }
+        }
+      ]
+    }
+  ]
+}

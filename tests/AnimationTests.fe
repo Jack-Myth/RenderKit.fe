@@ -1,0 +1,193 @@
+import rk from "../src/RenderKit";
+import render;
+import math;
+import os;
+import stdio;
+import json;
+
+def Check(ok: bool, label: string) {
+    if (!ok) { throw Error(label); }
+}
+def Near(x: number,y: number) { return math.Abs(x-y)<0.0001; }
+
+def CheckPlayback(d: render.Device) {
+    var doc = render.GltfDocument.Load("tests/Motion.gltf");
+    var model = rk.ImportGltf(d,doc);
+    Check(model.Animations.Length == 3 && model.Warnings.Length == 0,"clip import");
+    Check(rk.ImportGltf(d,doc,1).Animations.Length == 0,"filter inactive targets");
+    var other = rk.ImportGltf(d,doc);
+    var n = model.Child(0);
+    var p = model.Mixer;
+    var base = p.LayerAt();
+    var turn = model.Animations[0];
+    Check(turn.Name == "Turn" && turn.Duration == 3,"clip metadata");
+    p.Play(turn,false);
+    Check(n.Position.X == 0 && n.Scale.X == 1,"before first key");
+    p.Update(1.99);
+    Check(n.Scale.X == 1,"step before key");
+    p.Seek(2);
+    Check(n.Scale.Y == 3 && n.Scale.Z == 4,"step at key");
+    Check(Near(n.Position.X,2.5),"Hermite scales tangents by interval");
+    var point = n.Child(0).WorldMatrix().TransformPoint(math.Vec3.Zero());
+    Check(Near(point.X,2.5) && Near(point.Y,2),"slerp and child transform");
+    Check(other.Child(0).Position.X == 9 && !other.Mixer.LayerAt().Playing,"independent players");
+    base.Playing = false;
+    p.Update(0.25);
+    Check(base.Time() == 2,"pause");
+    base.Playing = true;
+    p.Update(5);
+    Check(!base.Playing && base.Time() == 3 && n.Position.X == 4,"one-shot endpoint");
+    p.Play(model.Animations[1]);
+    Check(n.Quaternion == null && n.Scale.X == 1,"restore untracked properties");
+    base.Speed = 2;
+    p.Update(2.25);
+    Check(base.Time() == 0.5 && Near(n.Position.X,1.5),"loop and speed");
+    base.Speed = -1;
+    p.Update(0.75);
+    Check(base.Time() == 1.75 && Near(n.Position.X,2.75),"reverse loop");
+    p.Play(model.Animations[2],false);
+    Check(base.Time() == 2,"reverse start");
+    p.Update(1);
+    Check(Near(n.Quaternion.Z,math.Sqrt(0.5)) && Near(n.Quaternion.W,math.Sqrt(0.5)),"normalized cubic quaternion");
+    p.Stop();
+    Check(n.Position.X == 9 && n.Quaternion == null && !base.Playing,"stop and reset");
+}
+
+def CheckInvalid(d: render.Device) {
+    var root = render.GltfDocument.Load("tests/Motion.gltf").GetRoot() as object;
+    var clip = (root.animations as Array)[0] as object;
+    var channels = clip.channels as Array;
+    channels.Add(channels[0]);
+    var rejected = false;
+    try { rk.ImportGltf(d,render.GltfDocument.Parse(json.Stringify(root))); }
+    catch (e) { rejected = e.message.Contains("duplicate"); }
+    Check(rejected,"duplicate targets");
+}
+
+def CheckHarbor(app: rk.Application) {
+    var model = rk.LoadGltf(app.Device,"examples/Harbor.glb");
+    Check(model.Animations.Length == 1 && model.Animations[0].Duration == 4,"GLB motion");
+    model.Mixer.Play(model.Animations[0]);
+    var scene = rk.Scene();
+    var sun = rk.DirectionalLight();
+    sun.Direction = math.Vec3.Create(0.55,-0.85,-0.65);
+    scene.Add(sun);
+    scene.Add(model);
+    sun.Shadow = rk.Shadow();
+    sun.Shadow.Resolution = 256;
+    var camera = rk.OrthographicCamera(2);
+    camera.Position = math.Vec3.Create(-0.42,0.6,6);
+    camera.Target = math.Vec3.Create(-0.42,0.6,2.8);
+    var target = render.RenderTarget.Create(app.Device,128,128);
+    var images: Array<render.Image> = [];
+    for (var i=0; i<3; i+=1) {
+        model.Mixer.Seek(i*i);
+        app.Device.BeginFrame();
+        try { app.Graphics.Render(scene,camera,target); }
+        finally { app.Device.EndFrame(); }
+        if (app.Device.GetBackend() != "noop") { images.Add(target.ReadImage()); }
+    }
+    target.Dispose();
+    if (images.Length == 0) { return; }
+    var moved = 0;
+    var seam = 0;
+    for (var y=20; y<110; y+=3) {
+        for (var x=18; x<110; x+=3) {
+            var first = images[0].GetPixel(x,y)[0];
+            if (math.Abs(first-images[1].GetPixel(x,y)[0])>30) { moved += 1; }
+            if (first != images[2].GetPixel(x,y)[0]) { seam += 1; }
+        }
+    }
+    Check(moved>20 && seam==0,"rendered motion and loop seam");
+}
+
+def CheckCustom() {
+    var cube = rk.Mesh(rk.BoxGeometry(),rk.Material());
+    var clip = rk.AnimationClip("Lift");
+    var keys: Array<number> = [0,1,2];
+    var data: Array<number> = [0,0,0, 0,2,0, 0,0,0];
+    clip.Add(cube,"translation",keys,data);
+    keys[1] = 0;
+    data[4] = 100;
+    var player = rk.AnimationMixer();
+    player.Play(clip);
+    player.Update(0.5);
+    Check(cube.Position.Y == 1,"script clip owns its keys");
+    player.Stop();
+    Check(cube.Position.Y == 0,"script clip reset");
+    var rejected = false;
+    try { clip.Add(cube,"scale",keys,data); }
+    catch (err) { rejected = err.message.Contains("strictly increasing"); }
+    Check(rejected,"invalid key order");
+}
+
+def CheckMixer() {
+    var n = rk.Group();
+    n.Weights.Add(0.25);
+    var a = rk.AnimationClip("Move");
+    a.Add(n,"translation",[0,4],[0,0,0, 4,0,0]);
+    a.Add(n,"scale",[0],[3,3,3]);
+    a.Add(n,"rotation",[0],[0,0,0,1]);
+    var b = rk.AnimationClip("Turn");
+    b.Add(n,"translation",[0,4],[10,0,0, 18,0,0]);
+    b.Add(n,"weights",[0],[1]);
+    b.Add(n,"rotation",[0],[0,0,1,0]);
+    var c = rk.AnimationClip("Stop");
+    c.Add(n,"translation",[0],[-5,0,0]);
+    var mixer = rk.AnimationMixer();
+    mixer.Play(a);
+    mixer.Update(1);
+    mixer.CrossFade(b,2);
+    Check(Near(n.Position.X,1),"fade begins at outgoing pose");
+    mixer.Update(1);
+    Check(Near(n.Position.X,7),"both clips advance");
+    Check(Near(n.Scale.X,2) && Near(n.Weights[0],0.625),"missing channels fade via rest pose");
+    Check(Near(n.Quaternion.Z,math.Sqrt(0.5)) && Near(n.Quaternion.W,math.Sqrt(0.5)),"rotation blend");
+    mixer.CrossFade(c,1);
+    Check(Near(n.Position.X,7),"interrupted fade is continuous");
+    mixer.Paused = true;
+    mixer.Update(2);
+    Check(Near(n.Position.X,7),"pause during fade");
+    mixer.Paused = false;
+    mixer.Update(0.5);
+    Check(Near(n.Position.X,1.375),"three-way interruption");
+    mixer.Update(0.5);
+    Check(n.Position.X == -5 && n.Scale.X == 1 && n.Quaternion == null && n.Weights[0]==0.25,"finished fade");
+    mixer.Play(a);
+    var top = mixer.AddLayer();
+    var control = mixer.LayerAt(top);
+    control.Weight = 0.5;
+    mixer.Play(b,true,top);
+    mixer.Update(1);
+    Check(Near(n.Position.X,6.5) && Near(n.Scale.Y,3),"weighted override");
+    control.Playing = false;
+    mixer.Update(1);
+    Check(Near(n.Position.X,7) && control.Time()==1,"layer clocks");
+    control.Playing = true;
+    mixer.CrossFade(c,2,true,top);
+    mixer.Update(1);
+    Check(Near(n.Position.X,3.75),"layer blend preserves base fraction");
+    mixer.Stop(top);
+    Check(Near(n.Position.X,3) && Near(n.Weights[0],0.25),"stopping overlay reveals base");
+    mixer.CrossFade(c,0);
+    Check(n.Position.X == -5,"zero fade");
+    var failed = false;
+    try { mixer.CrossFade(a,-1); } catch (e) { failed = true; }
+    Check(failed && n.Position.X == -5,"invalid fade keeps pose");
+    mixer.Stop();
+    Check(n.Position.X == 0 && n.Scale.Y == 1,"mixer reset");
+}
+
+def main() {
+    var backend = "d3d11";
+    if (os.Args().Length > 0) { backend = os.Args()[0]; }
+    var app = rk.Application(320,240,"Animation tests",backend);
+    try {
+        CheckCustom();
+        CheckMixer();
+        CheckPlayback(app.Device);
+        CheckInvalid(app.Device);
+        CheckHarbor(app);
+    } finally { app.Close(); }
+    stdio.Console.PrintLine("Animation tests passed ("+backend+")");
+}

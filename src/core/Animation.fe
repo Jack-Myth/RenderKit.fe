@@ -1,0 +1,442 @@
+import math;
+import gltf from "./Gltf";
+
+// Static transformations and animation tracks operate on the same node.
+export class Transform {
+    var Weights: Array<number> = [];
+    var Matrix: math.Mat4;
+    var Quaternion: math.Quat;
+    var Position: math.Vec3;
+    var Rotation: math.Vec3;
+    var Scale: math.Vec3;
+
+    def Transform() {
+        this.Position = math.Vec3.Zero();
+        this.Rotation = math.Vec3.Zero();
+        this.Scale = math.Vec3.One();
+    }
+
+    def LocalMatrix() {
+        var r = this.Rotation;
+        var rotation = math.Quat.FromEuler(r.X,r.Y,r.Z);
+        if (this.Quaternion != null) { rotation = rotation.Mul(this.Quaternion); }
+        var local = math.Mat4.TRS(this.Position,rotation,this.Scale);
+        if (this.Matrix != null) { return local.Mul(this.Matrix); }
+        return local;
+    }
+}
+
+class Track {
+    private var target: Transform;
+    private var path: string;
+    private var mode: string;
+    private var times: Array<number> = [];
+    private var values: Array<number> = [];
+    private var width = 3;
+    private var restVector: math.Vec3;
+    private var restWeights: Array<number> = [];
+    private var restRotation: math.Quat;
+
+    def Track(node: Transform, path: string, mode: string, times: Array<number>, values: Array<number>) {
+        if (mode != "LINEAR" && mode != "STEP" && mode != "CUBICSPLINE") {
+            throw Error("unsupported interpolation: "+mode);
+        }
+        if (times.Length == 0 || (mode == "CUBICSPLINE" && times.Length < 2)) {
+            throw Error("insufficient animation keys");
+        }
+        for (var i=0; i<times.Length; i+=1) {
+            if (!math.IsFinite(times[i]) || times[i]<0 || (i>0 && times[i]<=times[i-1])) {
+                throw Error("key times must be nonnegative and strictly increasing");
+            }
+        }
+        this.target = node;
+        this.path = path;
+        this.mode = mode;
+        this.times = times;
+        this.values = values;
+        if (path == "weights") {
+            this.width = node.Weights.Length;
+            if (this.width == 0) { throw Error("no morph targets for weights track"); }
+            this.restWeights = node.Weights.Slice(0);
+        } else if (path == "rotation") {
+            this.width = 4;
+            this.restRotation = node.Quaternion;
+        } else if (path == "translation") { this.restVector = node.Position; }
+        else { this.restVector = node.Scale; }
+        var expected = this.width*times.Length;
+        if (mode == "CUBICSPLINE") { expected *= 3; }
+        if (values.Length != expected) { throw Error("wrong number of animation values"); }
+    }
+
+    def Conflicts(other: Track) { return other.Matches(this.target,this.path); }
+
+    def Matches(node: Transform, path: string) { return this.target == node && this.path == path; }
+
+    def Reset() {
+        if (this.path == "weights") {
+            for (var i=0; i<this.width; i+=1) { this.target.Weights[i] = this.restWeights[i]; }
+        } else if (this.path == "rotation") { this.target.Quaternion = this.restRotation; }
+        else if (this.path == "translation") { this.target.Position = this.restVector; }
+        else { this.target.Scale = this.restVector; }
+    }
+
+    private def QuaternionAt(i: number) {
+        return math.Quat.Create(this.values[i],this.values[i+1],this.values[i+2],this.values[i+3]).Normalize();
+    }
+
+    private def Component(i: number, u: number, dt: number) {
+        var a = this.values[i];
+        if (u == 0) { return a; }
+        var k = this.width;
+        if (this.mode == "LINEAR") { return math.Lerp(a,this.values[i+k],u); }
+        // Cubic keys contain an incoming tangent, the value and an outgoing tangent.
+        var v = 1-u;
+        return a*v*v*(1+2*u)+this.values[i+k]*dt*u*v*v
+             + this.values[i+3*k]*u*u*(1+2*v)-this.values[i+2*k]*dt*u*u*v;
+    }
+
+    private def ApplyRotation(value: math.Quat, alpha: number) {
+        if (alpha < 1) {
+            var from = this.target.Quaternion;
+            if (from == null) { from = math.Quat.Identity(); }
+            value = from.Slerp(value,alpha);
+        }
+        this.target.Quaternion = value;
+    }
+
+    def Sample(time: number, alpha: number) {
+        if (alpha <= 0) { return; }
+        // Find the last key at or before time, clamping each channel independently.
+        var left = 0;
+        var right = this.times.Length;
+        while (right-left>1) {
+            var mid = math.Floor((left+right)/2);
+            if (this.times[mid]<=time) { left = mid; }
+            else { right = mid; }
+        }
+        var offset = left;
+        if (this.mode == "CUBICSPLINE") { offset = left*3+1; }
+        offset *= this.width;
+        var dt = 0;
+        var u = 0;
+        if (right<this.times.Length && time>this.times[left] && this.mode != "STEP") {
+            dt = this.times[right]-this.times[left];
+            u = (time-this.times[left])/dt;
+        }
+        if (this.path == "weights") {
+            for (var k=0; k<this.width; k+=1) {
+                this.target.Weights[k] = math.Lerp(this.target.Weights[k],this.Component(offset+k,u,dt),alpha);
+            }
+        } else if (this.path == "rotation" && this.mode == "LINEAR" && u>0) {
+            this.ApplyRotation(this.QuaternionAt(offset).Slerp(this.QuaternionAt(offset+4),u),alpha);
+        } else {
+            var x = this.Component(offset,u,dt);
+            var y = this.Component(offset+1,u,dt);
+            var z = this.Component(offset+2,u,dt);
+            if (this.path == "rotation") {
+                this.ApplyRotation(math.Quat.Create(x,y,z,this.Component(offset+3,u,dt)).Normalize(),alpha);
+            } else if (this.path == "translation") {
+                this.target.Position = this.target.Position.Lerp(math.Vec3.Create(x,y,z),alpha);
+            } else { this.target.Scale = this.target.Scale.Lerp(math.Vec3.Create(x,y,z),alpha); }
+        }
+    }
+}
+
+export class Clip {
+    var Name: string;
+    var Duration: number;
+    private var tracks: Array<Track> = [];
+
+    def Add(node: Transform, path: string, times: Array<number>, values: Array<number>, mode = "LINEAR") {
+        if (node == null) { throw Error("expected animation target"); }
+        if (path != "rotation" && path != "translation" && path != "scale" && path != "weights") {
+            throw Error("unknown animation path: "+path);
+        }
+        for (var i=0; i<this.tracks.Length; i+=1) {
+            if (this.tracks[i].Matches(node,path)) { throw Error("duplicate animation target"); }
+        }
+        for (var j=0; j<values.Length; j+=1) {
+            if (!math.IsFinite(values[j])) { throw Error("animation values must be finite"); }
+        }
+        this.tracks.Add(Track(node,path,mode,times.Slice(0),values.Slice(0)));
+        this.Duration = math.Max(this.Duration,times[times.Length-1]);
+    }
+
+    // Share immutable key data. Each player still owns its time and playback state.
+    def Include(other: Clip) {
+        if (other == null || other == this) { throw Error("invalid source clip"); }
+        for (var i=0; i<other.tracks.Length; i+=1) {
+            for (var j=0; j<this.tracks.Length; j+=1) {
+                if (this.tracks[j].Conflicts(other.tracks[i])) { throw Error("overlapping animation targets"); }
+            }
+        }
+        for (var i=0; i<other.tracks.Length; i+=1) { this.tracks.Add(other.tracks[i]); }
+        this.Duration = math.Max(this.Duration,other.Duration);
+    }
+
+    def Count() { return this.tracks.Length; }
+    def At(index: number) { return this.tracks[index]; }
+
+    def Sample(seconds: number, weight = 1) {
+        for (var i=0; i<this.tracks.Length; i+=1) { this.tracks[i].Sample(seconds,weight); }
+    }
+
+    def Reset() {
+        for (var i=0; i<this.tracks.Length; i+=1) { this.tracks[i].Reset(); }
+    }
+}
+
+// A running clip has its own clock. Fading out does not freeze that clock.
+class Action {
+    var Source: Clip;
+    var Time: number;
+    var Loop: bool;
+    var StartWeight: number;
+    var Weight: number;
+
+    def Action(clip: Clip, loop: bool, reverse: bool) {
+        this.Source = clip;
+        this.Loop = loop;
+        if (reverse) { this.Time = clip.Duration; }
+    }
+
+    def Advance(step: number): bool {
+        var duration = this.Source.Duration;
+        var t = this.Time+step;
+        if (this.Loop && duration>0) {
+            this.Time = t-math.Floor(t/duration)*duration;
+            return false;
+        }
+        this.Time = math.Clamp(t,0,duration);
+        return duration==0 || (t>=duration && step>0) || (t<=0 && step<0);
+    }
+}
+
+// Only clips that animate this property contribute to its accumulated weight.
+// The remaining fraction comes from the lower layers, or the original pose.
+class Channel {
+    var Tracks: Array<Track> = [];
+    var Actions: Array<Action> = [];
+
+    def Apply(weight: number) {
+        var total = 0;
+        for (var i=0; i<this.Actions.Length; i+=1) { total += this.Actions[i].Weight; }
+        var accumulated = math.Max(0,1-total*weight);
+        for (var i=0; i<this.Actions.Length; i+=1) {
+            var action = this.Actions[i];
+            var portion = action.Weight*weight;
+            if (portion>0) {
+                accumulated += portion;
+                this.Tracks[i].Sample(action.Time,portion/accumulated);
+            }
+        }
+    }
+}
+
+export class Layer {
+    var Playing = false;
+    var Speed = 1;
+    var Weight = 1;
+    private var actions: Array<Action> = [];
+    private var channels: Array<Channel> = [];
+    private var elapsed: number;
+    private var duration: number;
+
+    def Time() {
+        if (this.actions.Length == 0) { return 0; }
+        return this.actions[this.actions.Length-1].Time;
+    }
+
+    // Build the overlap list once on transition, never in the frame loop.
+    private def Bind(action: Action, track: Track) {
+        var channel: Channel;
+        for (var i=0; i<this.channels.Length; i+=1) {
+            if (this.channels[i].Tracks[0].Conflicts(track)) {
+                channel = this.channels[i];
+                break;
+            }
+        }
+        if (channel == null) {
+            channel = Channel();
+            this.channels.Add(channel);
+        }
+        channel.Actions.Add(action);
+        channel.Tracks.Add(track);
+    }
+
+    def Restore() {
+        for (var i=this.actions.Length-1; i>=0; i-=1) { this.actions[i].Source.Reset(); }
+    }
+
+    def Clear() {
+        this.actions.SetLength(0);
+        this.channels.SetLength(0);
+        this.duration = 0;
+        this.Playing = false;
+    }
+
+    def Start(clip: Clip, loop: bool, seconds: number) {
+        if (seconds == 0) { this.Clear(); }
+        this.duration = seconds;
+        this.elapsed = 0;
+        this.Playing = true;
+        var next = Action(clip,loop,this.Speed<0);
+        if (seconds == 0) { next.Weight = 1; }
+        // Retain the current blend during an interrupted transition.
+        for (var i=this.actions.Length-1; i>=0; i-=1) {
+            var action = this.actions[i];
+            if (action.Weight == 0) { this.actions.RemoveAt(i); }
+            else { action.StartWeight = action.Weight; }
+        }
+        this.actions.Add(next);
+        this.channels.SetLength(0);
+        if (seconds>0) {
+            for (var i=0; i<this.actions.Length; i+=1) {
+                var action = this.actions[i];
+                for (var j=0; j<action.Source.Count(); j+=1) { this.Bind(action,action.Source.At(j)); }
+            }
+        }
+    }
+
+    def Seek(seconds: number) {
+        if (this.actions.Length == 0) { throw Error("no active animation clip"); }
+        if (!math.IsFinite(seconds)) { throw Error("invalid animation time"); }
+        var current = this.actions[this.actions.Length-1];
+        current.Time = math.Clamp(seconds,0,current.Source.Duration);
+    }
+
+    def Advance(delta: number) {
+        if (!this.Playing || this.actions.Length == 0 || delta == 0) { return; }
+        var last = this.actions.Length-1;
+        var current = this.actions[last];
+        var ended = false;
+        if (this.Speed != 0) {
+            var step = delta*this.Speed;
+            if (!math.IsFinite(step)) { throw Error("invalid animation speed"); }
+            for (var i=0; i<=last; i+=1) { ended = this.actions[i].Advance(step); }
+        }
+        if (this.duration>0) {
+            this.elapsed += delta;
+            var t = math.Min(this.elapsed/this.duration,1);
+            for (var i=0; i<last; i+=1) {
+                this.actions[i].Weight = this.actions[i].StartWeight*(1-t);
+            }
+            current.Weight = t;
+            if (t>=1) {
+                this.channels.SetLength(0);
+                this.actions.SetLength(0);
+                this.actions.Add(current);
+                this.duration = 0;
+            }
+        }
+        if (ended && this.duration == 0) { this.Playing = false; }
+    }
+
+    def Apply() {
+        if (this.actions.Length == 0 || this.Weight==0) { return; }
+        if (this.duration == 0) {
+            var current = this.actions[0];
+            current.Source.Sample(current.Time,this.Weight);
+        } else {
+            for (var i=0; i<this.channels.Length; i+=1) { this.channels[i].Apply(this.Weight); }
+        }
+    }
+}
+
+export class Mixer {
+    private var layers: Array<Layer> = [];
+    var Paused = false;
+
+    def Mixer() { this.layers.Add(Layer()); }
+
+    def AddLayer() {
+        this.layers.Add(Layer());
+        return this.layers.Length-1;
+    }
+
+    def LayerAt(index = 0) {
+        if (index<0 || index>=this.layers.Length || math.Floor(index)!=index) { throw Error("invalid animation layer"); }
+        return this.layers[index];
+    }
+
+    private def Restore() {
+        for (var i=this.layers.Length-1; i>=0; i-=1) { this.layers[i].Restore(); }
+    }
+
+    private def Apply() {
+        for (var i=0; i<this.layers.Length; i+=1) { this.layers[i].Apply(); }
+    }
+
+    def Play(clip: Clip, loop = true, layer = 0) {
+        this.CrossFade(clip,0,loop,layer);
+    }
+
+    def CrossFade(clip: Clip, seconds: number, loop = true, layer = 0) {
+        var slot = this.LayerAt(layer);
+        if (clip == null) { throw Error("expected animation clip"); }
+        if (!math.IsFinite(seconds) || seconds<0) { throw Error("invalid fade duration"); }
+        this.Restore();
+        slot.Start(clip,loop,seconds);
+        this.Apply();
+    }
+
+    def Seek(seconds: number, layer = 0) {
+        this.LayerAt(layer).Seek(seconds);
+        this.Restore();
+        this.Apply();
+    }
+
+    def Stop(layer = -1) {
+        if (layer == -1) {
+            this.Restore();
+            for (var i=0; i<this.layers.Length; i+=1) { this.layers[i].Clear(); }
+        } else {
+            var slot = this.LayerAt(layer);
+            this.Restore();
+            slot.Clear();
+            this.Apply();
+        }
+    }
+
+    def Update(delta: number) {
+        if (this.Paused) { return; }
+        if (!math.IsFinite(delta) || delta<0) { throw Error("expected nonnegative delta seconds"); }
+        for (var i=0; i<this.layers.Length; i+=1) {
+            var weight = this.layers[i].Weight;
+            if (!math.IsFinite(weight) || weight<0 || weight>1) { throw Error("invalid animation layer weight"); }
+        }
+        this.Restore();
+        for (var i=0; i<this.layers.Length; i+=1) { this.layers[i].Advance(delta); }
+        this.Apply();
+    }
+}
+
+export def ReadClips(assets: gltf.Assets, nodes: Array<Transform>): Array<Clip> {
+    var animations = gltf.List(assets.Root,"animations");
+    var clips: Array<Clip> = [];
+    for (var i=0; i<animations.Length; i+=1) {
+        var data = animations[i] as object;
+        var samplers = gltf.List(data,"samplers");
+        var channels = gltf.List(data,"channels");
+        var clip = Clip();
+        clip.Name = gltf.Text(data,"name");
+        var active = false;
+        for (var j=0; j<channels.Length; j+=1) {
+            var channel = channels[j] as object;
+            var target = channel.target as object;
+            var index = gltf.Number(target,"node",-1);
+            if (index == -1 || nodes[index] == null) { continue; }
+            var path = gltf.Text(target,"path");
+            if (path != "weights" && nodes[index].Matrix != null) { throw Error("glTF animation cannot target a matrix node"); }
+            var sampler = samplers[channel.sampler as number] as object;
+            var kind = "VEC3";
+            if (path == "rotation") { kind = "VEC4"; }
+            if (path == "weights") { kind = "SCALAR"; }
+            clip.Add(nodes[index],path,assets.KeyData(sampler.input as number,"SCALAR"),
+                assets.KeyData(sampler.output as number,kind,true),gltf.Text(sampler,"interpolation","LINEAR"));
+            active = true;
+        }
+        if (active) { clips.Add(clip); }
+    }
+    return clips;
+}

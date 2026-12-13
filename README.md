@@ -1,0 +1,320 @@
+# RenderKit.fe
+
+用 Feather 编写的 3D 场景库。包含透视与正交相机、轨道控制器、层级变换、共享网格、glTF 2.0 场景、骨骼蒙皮与形变动画、多光源与实时阴影、自定义 HLSL 材质、金属度与粗糙度 PBR、HDR 环境光照和 Bloom。
+
+[后续开发清单与验收条件](TODO.md)
+
+![Valley 实例绘制](valley.png)
+
+![Night Harbor 渲染结果](night.png)
+
+![Koi 渲染结果](koi.png)
+
+![Harbor 渲染结果](harbor.png)
+
+![Studio 渲染结果](studio.png)
+
+![Orbit 渲染结果](preview.png)
+
+## 目录
+
+| 路径 | 内容 |
+| --- | --- |
+| [src/RenderKit.fe](src/RenderKit.fe) | 库入口，仓库根目录下使用 `import rk from "./src/RenderKit";` |
+| [src/core](src/core) | 场景、几何、包围体、相机、动画、导入与渲染实现 |
+| [src/shaders](src/shaders) | 内置 HLSL |
+| [examples](examples) | 示例、模型、生成脚本和示例专用 HLSL |
+| [tests](tests) | 回归测试和测试资源 |
+| [benchmarks](benchmarks) | 可重复运行的性能测试 |
+
+## 运行
+
+Windows 上双击 `Valley.cmd` 查看实例山谷，双击 `Night.cmd` 查看夜港，双击 `Koi.cmd` 查看锦鲤，双击 `Harbor.cmd` 打开灯塔小岛，双击 `Studio.cmd` 启动材质展示，或双击 `Run.cmd` 启动 Orbit。左键拖动旋转视角，右键拖动平移，滚轮缩放，Esc 退出。启动器优先用环境变量 `FEATHER_EXE` 指向的可执行文件，其次使用相邻 ProjectFeather 的 `build/arch-test/feather.exe`，最后尝试 PATH 中的 `feather.exe`。
+
+需要支持 `object` 字段和构造调用初始化、包含 `render.Mesh.PackVertices`、`render.GltfDocument.GetAccessor`、`json.GetOrDefault`、`Device.SetTransform`、`Device.GetCapabilities`、`Device.GetStats`、`Device.DrawInstanced` 及实例语义支持、`Shader.CreateHlsl`、`RenderTarget.ReadImage`、`RenderTarget.CreateDepth`、`Texture.CreateCube`、`RenderTarget.CreateCubeFace`、`Texture.LoadHdr` 和 `Texture.DecodeHdr` 的新版 Feather。请保持 feather.exe、modules 中的原生模块和声明来自同一次构建。以下 PowerShell 命令以 RenderKit.fe 仓库为工作目录。
+
+```powershell
+$fe = '..\..\ProjectFeather\build\arch-test\feather.exe'
+.\Valley.cmd capture valley.png d3d12
+.\Night.cmd capture night.png d3d12
+& $fe run examples/Koi.fe
+.\Koi.cmd capture koi.png d3d12
+& $fe run examples/Harbor.fe
+.\Harbor.cmd capture harbor.png
+& $fe run examples/Studio.fe
+.\Studio.cmd capture studio.png
+& $fe run examples/Hello.fe
+& $fe run examples/Orbit.fe
+.\Run.cmd capture preview.png
+```
+
+[Hello.fe](examples/Hello.fe) 默认 D3D11，可运行 `& $fe run examples/Hello.fe -- d3d12`。[Orbit.fe](examples/Orbit.fe) 使用 Windows D3D11，运行时编译 [星空](examples/Sky.hlsl)、[云带](examples/Gas.hlsl) 和 [星环](examples/Rings.hlsl)。截图模式会将 2400×1520 离屏画面缩小为 1200×760。
+
+## Koi、蒙皮与形变
+
+[Koi.fe](examples/Koi.fe) 从同一个 [Koi.glb](examples/Koi.glb) 模板创建两条鱼，各自播放 Swim 动画。按 A 暂停，B 切换骨骼，F 切换鱼鳍形变，S 切换投影。鱼身有四节骨骼，两片鱼鳍分别由形变目标控制。[Pond.hlsl](examples/Pond.hlsl) 负责池底的水波光纹和接收阴影。[Koi.blend](examples/Koi.blend) 保存了鱼的骨架、形变键、内嵌贴图和 Swim 动画，可直接在 Blender 编辑。运行 `& $fe run examples/BakeKoi.fe` 会按脚本重新生成 GLB，覆盖同名文件。
+
+- glTF 的 joints、inverseBindMatrices、JOINTS_0 和 WEIGHTS_0 生成每个蒙皮实例的 `Mesh.Skin`。关节矩阵按 `inverse(meshWorld) * jointWorld * inverseBind` 计算，缺少逆绑定矩阵时使用单位矩阵。关节数量由 RGBA32F 骨骼纹理高度限制，每个顶点最多四个关节影响。权重归一化后用于线性混合。
+- [Mesh.hlsl](src/shaders/Mesh.hlsl) 先按目标权重叠加局部坐标下的位置、法线和切线增量，再执行蒙皮。每个网格最多 32 个形变目标，实际数据还需能装入一张 RGBA32F 纹理。同一节点的多个 primitive 共享 Weights 数组，按下标修改即可。不同节点可对同一几何设置独立的权重，节点初值优先于网格默认值。
+- 通过 `clip.Add(node,"weights",times,values)` 添加表情或鱼鳍动画。每个时刻连续存放所有目标的权重。三次样条依次存入全部入切线、全部权重、全部出切线。
+- 部分 Blender 导出设置会把骨骼和形变分开。若它们对应同一段动作，用 `model.Mixer.Play(rk.CombineClips("Swim",model.Animations))` 合并互不冲突的轨道，持续时间取最长片段。多个片段写入同一节点的同一属性会报错，请分开播放或只合并选中的片段。
+- `Geometry.Format` 保存实际布局。内置几何使用 Position、Normal、TexCoord0、TexCoord1、Tangent 和 Color0。含关节的网格额外提供 Indices 和 Weight。导出自定义顶点缓冲时，将同一个 `render.VertexLayout` 分别传入 `mesh.PackVertices(layout)` 和 `render.VertexBuffer.Create(device,layout,bytes)`，用 `layout.Stride` 读取步长。
+
+## 夜港、多光源与阴影
+
+[Night.fe](examples/Night.fe) 在小岛上放置六盏灯。其中月光用三级方向光阴影，灯塔用旋转聚光灯，码头提灯用全向点光源阴影。正常模式每帧绘制 10 个阴影视图。按 D 依次查看月光级联、灯塔投影、提灯立方体各面的覆盖与遮挡，再按一次恢复。S 开关全部阴影，L 开关码头灯，A 暂停动画。
+
+新场景没有默认直射光。灯和网格都可以加入 Group，跟随父节点变换和 Visible。Direction 是光线射出的局部方向，默认沿 −Z。世界空间中的位置和方向由节点层级决定。颜色使用线性 RGB。关闭单盏灯可将 Intensity 设为 0，隐藏整个灯具则用 Visible。
+
+```feather
+var lamp = rk.PointLight();
+lamp.Position = math.Vec3.Create(1,2,1);
+lamp.Color = math.Vec3.Create(1,0.4,0.12);
+lamp.Intensity = 6;
+lamp.Range = 5;
+lamp.Shadow = rk.Shadow();
+lamp.Shadow.Resolution = 256;
+scene.Add(lamp);
+
+var spot = rk.SpotLight();
+spot.Position = math.Vec3.Create(0,4,1);
+spot.Direction = math.Vec3.Create(0,-1,-0.25);
+spot.InnerAngle = 0.18;
+spot.OuterAngle = 0.42;
+spot.Intensity = 50;
+spot.Shadow = rk.Shadow();
+scene.Add(spot);
+```
+
+| 灯光 | 光照 | 阴影开销 |
+| --- | --- | --- |
+| `DirectionalLight` | 平行光，照度为 lux | 1 张正交深度图，或 2 至 4 级级联 |
+| `SpotLight` | 光强为 cd，内外半锥角用弧度，内角小于外角，外角最大 π/2 | 1 张透视深度图 |
+| `PointLight` | 光强为 cd，向所有方向发光 | 1 张深度立方体，绘制 6 个面 |
+
+- 点光源和聚光灯按距离平方反比衰减，计算时将距离下限设为 0.01。Range 为 0 时无限延伸，正值让光在指定半径处衰减至零。阴影 Near 和 Far 默认是 0.05 和 50，Far 受正值 Range 限制。
+- 为灯设置 `Shadow = rk.Shadow()` 启用投影，设为 null 关闭。Resolution 默认 1024。Bias 为归一化深度偏移，NormalBias 为世界单位偏移。Radius 可选 0 到 4，0 关闭额外滤波。Strength 从 0 到 1。
+- 单级方向光用世界坐标 Center、边长 Size 和深度 Depth 定义固定区域。设置 `sun.Shadow.Cascades = 3` 后按相机视锥分段，MaxDistance 限制最远距离，Depth 留出额外投影空间。透视相机用 SplitLambda 在均匀分段与对数分段间插值，正交相机均匀分段。级联中心按纹素对齐，Blend 控制每段末尾的过渡比例，范围为 0 至 0.5。
+- 单次渲染最多 16 盏有效灯，超出会报错。6 个平面深度图槽位由方向光与聚光灯共用，另有 2 个立方体槽位。`scene.ShadowBudget` 默认允许 12 个阴影视图，按场景树深度优先顺序分配。预算或槽位不足时保留光照，整盏灯跳过投影。可用 `app.Graphics.LightCount`、`ShadowPasses`、`ShadowDrawCalls` 和 `DroppedShadows` 查看有效灯数、阴影视图数、阴影绘制次数和未分配投影的灯数。
+- `scene.ShadowDebug` 取从 1 开始的有效灯序号，0 恢复正常材质。内置受光材质用颜色区分级联或立方体面，暗色表示遮挡，灰色表示没有覆盖。自定义 HLSL 需自行接入。
+- [KHR_lights_punctual](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_lights_punctual) 导入的灯作为子节点随模型移动，`model.Lights` 按遍历顺序列出实例。保留线性颜色、光度值、范围和半锥角，投影需自行开启。
+
+## Harbor、glTF 和方向光阴影
+
+[Harbor.fe](examples/Harbor.fe) 加载 [Harbor.glb](examples/Harbor.glb)，灯塔条纹用的是内嵌 PNG。帆船的起伏与转动来自 GLB 里的 Tide 动画。按 A 暂停或继续，S 开关投影，P 切换硬边与软边，L 让太阳绕小岛转动。运行 `& $fe run examples/BakeHarbor.fe` 可重新生成这个独立的 GLB。
+
+```feather
+// app 和 scene 的初始化见下方“第一个场景”。
+var model = rk.LoadGltf(app.Device,"examples/Harbor.glb");
+scene.Add(model);
+var sun = rk.DirectionalLight();
+sun.Direction = math.Vec3.Create(0.8,-1,-0.55);
+sun.Intensity = 3;
+var shadow = rk.Shadow();
+shadow.Center = math.Vec3.Create(0,1.6,0);
+shadow.Size = 10;
+shadow.Depth = 16;
+shadow.Radius = 3;
+sun.Shadow = shadow;
+scene.Add(sun);
+```
+
+- `LoadGltf(device,path,sceneIndex=-1)` 返回可直接加入场景的 GltfModel。默认使用文件指定的场景，未指定时选第一个。没有场景列表时按父子关系寻找根节点。也可用 `render.GltfDocument.Parse(bytesOrText,baseDir)` 和 `rk.ImportGltf(device,document,sceneIndex)` 从内存加载。
+- 导入器保留节点名称、层级、矩阵或 TRS，按 primitive 拆出子 Mesh，同一模型内复用几何、材质和纹理。修改共享材质会影响所有引用它的节点。若 `model.CameraNodes.Length > 0`，`model.Camera(i)` 会按当前世界矩阵创建相机快照，默认 i 为 0。
+- 支持金属度与粗糙度、底色、法线、环境遮蔽、自发光、顶点色、双面、透明模式、`KHR_materials_unlit` 和 `KHR_materials_emissive_strength`。图像支持 GLB 的 bufferView、base64 data URI 和相对文件。外部资源以文档所在目录或 baseDir 为基准。
+- 支持三角网格与稀疏 accessor。内置材质可按贴图分别选择 UV0 或 UV1。未知必需扩展、第三套 UV 或不支持的拓扑会报错。查看 `model.Warnings` 了解被忽略的可选功能。暂不支持 Draco、Meshopt 和 KTX2 解码。
+- 节点的 `CastShadow`、`ReceiveShadow` 开关作用于整个子树。内置材质使用 [Shadow.hlsl](src/shaders/Shadow.hlsl) 做加权 PCF。MASK 在颜色与深度阶段使用同一裁剪规则，BLEND 按网格原点从远到近混合，关闭深度写入，不投影。相交的透明面可能需要拆成多个网格。自定义片元着色器需自行处理透明度、裁剪与接收阴影。投影与内置颜色阶段共享蒙皮和形变计算。自定义顶点着色器中的额外变形不会自动写入阴影。
+
+## 播放动画
+
+导入模型后，`model.Animations` 按文件顺序列出所选场景中有可播放轨道的片段。每段有 Name 和 Duration（秒）。每个模型都有独立的 Mixer。播放前先检查数组长度，在每帧绘制前调用一次 Update。
+
+```feather
+if (model.Animations.Length > 0) {
+    model.Mixer.Play(model.Animations[0]);
+}
+while (app.Poll(orbit)) {
+    model.Mixer.Update(app.DeltaTime);
+    app.Render(scene,camera);
+}
+```
+
+也可以直接给 Feather 创建的 Group 或 Mesh 添加轨道。下面的方块每两秒上下往返一次。在主循环里调用 `mixer.Update(app.DeltaTime)`。
+
+```feather
+var cube = rk.Mesh(rk.BoxGeometry(),rk.StandardMaterial(0.1,0.65,0.9));
+scene.Add(cube);
+var lift = rk.AnimationClip("Lift");
+lift.Add(cube,"translation",[0,1,2],[0,0,0, 0,2,0, 0,0,0]);
+var mixer = rk.AnimationMixer();
+mixer.Play(lift);
+```
+
+- `clip.Add(node,path,times,values,mode="LINEAR")` 复制时间与数值。时间从非负秒数开始，严格递增。translation 和 scale 每帧三个分量，rotation 是四元数 XYZW。每段中同一节点的同一属性只能添加一次。
+- LINEAR 对位置和缩放做线性插值，对旋转做最短弧球面插值。STEP 保持前一帧的值。CUBICSPLINE 为每个关键帧提供入切线、值和出切线，切线按每秒变化量填写，四元数插值后归一化。各轨道在首尾范围外保持最近的值。
+- `mixer.Play(clip,loop=true,layer=0)` 立即切换动作。`mixer.CrossFade(clip,seconds,loop=true,layer=0)` 在指定秒数内切换，原动作与新动作同时推进。过渡中再次切换会从当前混合比例开始。缺失的属性逐渐恢复到下层姿态，最底层恢复到建轨时的初值。
+- `mixer.Paused` 暂停全部层。`mixer.LayerAt(index)` 返回指定层，默认第 0 层。每层可独立设置 Playing、Speed 和 Weight（0 到 1）。负速度从末尾开始倒放。非循环播放结束后保留终点。用 `mixer.LayerAt().Time()` 读取当前目标片段的时间，`mixer.Seek(seconds,layer)` 定位该片段。
+- 调用 `mixer.AddLayer()` 新建一层并取得编号。高层只覆盖有轨道的属性，权重为 0 时完全保留下层姿态。每帧只调用一次 `mixer.Update(delta)`。`mixer.Stop(layer)` 停掉一层并立即还原下层姿态，`mixer.Stop()` 停掉全部层。导入相机参与动画时，在 Update 后调用 `model.Camera(i)`。
+- [Koi.fe](examples/Koi.fe) 用第 0 层播放游动，第 1 层控制鱼鳍，第 2 层控制脊柱。按 F 或 B 时用 0.45 秒切到指定姿态，再按一次就切回空片段，让底层动作重新显现。
+
+例如，在上面的升降动画中给方块叠加一层旋转。把这段放在 `mixer.Play(lift)` 之后。
+
+```feather
+var layer = mixer.AddLayer();
+var turn = rk.AnimationClip("Turn");
+turn.Add(cube,"rotation",[0,1,2],[0,0,0,1, 0,1,0,0, 0,0,0,1]);
+var control = mixer.LayerAt(layer);
+control.Weight = 0.6;
+mixer.CrossFade(turn,0.35,true,layer);
+```
+
+## Studio 与 PBR
+
+[Studio.fe](examples/Studio.fe) 演示了三种材质、程序化摄影棚光源、环境遮蔽贴图和多分辨率辉光。示例使用 Windows D3D11。按 B 切换辉光、E 切换环境光照、R 切换中间球的粗糙度、M 切换中间球的金属度。底座接触暗部使用预设遮蔽图，地面彩光由片元着色器模拟。Studio 示例未开启实时阴影，场景反射来自环境贴图。
+
+```feather
+// 在创建 app 和 scene 后调用。程序退出时用 app.Close() 释放设备资源。
+scene.Environment = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
+scene.EnvironmentIntensity = 1;
+scene.EnvironmentRotation = 0;
+scene.Exposure = 1;
+scene.Bloom = 0.52;
+scene.BloomThreshold = 1.3;
+var brass = rk.StandardMaterial(1,0.72,0.36,1,0.19);
+scene.Add(rk.Mesh(rk.SphereGeometry(),brass));
+```
+
+- `StandardMaterial(r,g,b,metalness,roughness)` 使用 GGX 镜面分布和 Schlick Fresnel。前三个参数和 Map 采用 sRGB。Metalness 和 Roughness 通常取 0 到 1，粗糙度最低按 0.055 计算。Emission 是底色自发光倍数。
+- `OrmMap` 使用线性数据，R 是环境遮蔽，G 和 B 分别乘以粗糙度和金属度。NormalMap 是切线空间法线，NormalScale 缩放 XY，着色器优先采用模型切线，缺失时根据世界位置和 UV 的屏幕导数重建。两者都可省略。
+- `scene.Environment` 接受线性 RGBA16F 经纬度全景。可用 `Texture.LoadHdr` 或 `Texture.DecodeHdr` 读取 Radiance RGBE（-Y +X），不支持 EXR。EnvironmentRotation 的单位为弧度。环境只参与光照，背景由场景单独绘制。
+- [Environment.hlsl](src/shaders/Environment.hlsl) 在 GPU 端为一张全景生成六档粗糙度反射、漫反射和 BRDF 查找表。首次渲染与更换全景会触发预处理，旋转和强度变化复用缓存。若原地修改同一张纹理，调用 `app.Graphics.InvalidateEnvironment()` 让下一帧重新处理。
+- `scene.Hdr = true`、启用环境、Bloom 大于零或非默认 Exposure 均开启浮点中间缓冲。自定义着色器在此模式下应输出线性 RGB。BloomThreshold 在线性空间提取亮部，Bloom 控制叠加强度，Exposure 为色调映射前的线性倍数。最后使用 ACES 近似曲线并转换到 sRGB。HDR 关闭时直接输出到目标。
+- 用 `.\Studio.cmd "D:\lighting\my.hdr"` 试用自己的全景。示例全景由 [BakeStudio.fe](examples/BakeStudio.fe) 生成，执行 `& $fe run examples/BakeStudio.fe` 可重新生成该文件。
+
+## 第一个场景
+
+在仓库根目录创建 `main.fe` 后执行 `& $fe run main.fe`。在其他项目里按相对路径导入时，给 Application 的第五个参数传入着色器目录，默认值 `src/shaders` 相对于进程工作目录。
+
+```feather
+import rk from "./src/RenderKit";
+import math;
+
+def main() {
+    var app = rk.Application();
+    try {
+        var scene = rk.Scene();
+        var sun = rk.DirectionalLight();
+        sun.Direction = math.Vec3.Create(0.55,-0.85,-0.65);
+        scene.Add(sun);
+        var camera = rk.PerspectiveCamera(45);
+        camera.Position = math.Vec3.Create(2,2,5);
+        var orbit = rk.OrbitControls(camera);
+        scene.Add(rk.Mesh(rk.TorusGeometry(1,0.32),rk.Material(0.95,0.42,0.2)));
+        while (app.Poll(orbit)) { app.Render(scene,camera); }
+    } finally { app.Close(); }
+}
+```
+
+## 直接传入 HLSL
+
+在上面的示例中用 `rk.Application(1100,720,"HLSL","d3d11")` 创建设备，然后将创建圆环和循环的两行替换为以下代码。
+
+```feather
+var mat = rk.FragmentMaterial(app.Device,
+    "float4 u_time; " +
+    "float4 main(float4 p:SV_POSITION, float2 uv:TEXCOORD0):SV_TARGET {" +
+    "    return float4(uv,0.5+0.5*sin(u_time.x),1);" +
+    "}");
+scene.Add(rk.Mesh(rk.SphereGeometry(),mat));
+var seconds = 0;
+while (app.Poll(orbit)) {
+    seconds += app.DeltaTime;
+    mat.SetVec4("u_time",seconds);
+    app.Render(scene,camera);
+}
+```
+
+- `FragmentMaterial(device, fragment, shaders="src/shaders")` 使用默认的 Mesh.hlsl。按顺序接收 float4 SV_POSITION、float4 TEXCOORD0（xy 为 UV0，zw 为 UV1）、float3 TEXCOORD1（世界法线）、float3 TEXCOORD2（世界坐标）、float4 COLOR0 和 float4 TEXCOORD3（切线和手性）。只用 UV0 可声明 float2 TEXCOORD0。可省略末尾不用的参数。
+- `ShaderMaterial(device, vertex, fragment)` 可自定义两个阶段。两个字符串也可以用 `stdio.IO.ReadAllText` 读取。顶点属性有 POSITION、NORMAL、TANGENT、TEXCOORD0、TEXCOORD1、COLOR0。带关节时定义 RK_SKIN，可读取 BLENDINDICES 和 BLENDWEIGHT。自定义顶点阶段自行处理蒙皮与形变，t7/s7 与 t8/s8 分别用于形变和骨骼。编译一次后复用材质，出错时查看 `err.message`。
+- `mat.SetVec4(name,x,y=0,z=0,w=0)` 按名称缓存 Uniform。矩阵和数组用 `mat.Set(uniform, values)`，其中 values 为列主序或连续分量数组。标量放在 float4 的 x 分量。
+- [Shadow.hlsl](src/shaders/Shadow.hlsl) 声明灯光和阴影数据。`u_rkLights.x` 是灯数，`u_rkLightData[64]` 每盏灯占 4 个 float4。用 `incident(i,world,normal,receiver,toLight)` 获取含衰减和投影的辐照颜色及指向光源的向量，i 从 0 开始。平面阴影用 t6、t9 至 t13，立方体用 t14、t15，比较采样器使用对应的 s 寄存器。拼接源码的示例见 [Koi.fe](examples/Koi.fe)。
+- `u_rkEye` 在透视模式下是相机位置和 1，正交模式下是朝向相机的方向和 0。`u_rkNormal` 是模型矩阵的逆转置。材质的 Map 绑定到 t0 和 s0，采样器名为 `s_rkMap`。
+- 直接编译源码使用 Windows D3D11 或 D3D12、Shader Model 5.0 和 main 入口。每阶段一个 b0，支持 float4、列主序 float3x3、float4x4 及其数组。源码须自包含。RenderKit 全部着色器使用运行时编译的 HLSL，默认 D3D11。当前不支持 Vulkan、OpenGL 或 Metal。
+
+## 实例绘制、裁剪和 LOD
+
+[Valley.fe](examples/Valley.fe) 将山谷里的 3,796 个方块合并成一个 InstancedMesh。地面、树、桥和水纹共用几何与材质。主相机和方向光各提交一次，HDR 后处理单独计算。按 A 暂停水纹，按 S 切换阴影。
+
+```feather
+var boxes = rk.InstancedMesh(rk.BoxGeometry(),rk.StandardMaterial(),1024);
+for (var i=0; i<boxes.Count(); i+=1) {
+    var p = math.Vec3.Create(i%32-15.5,0,math.Floor(i/32)-15.5);
+    boxes.SetMatrixAt(i,math.Mat4.Translate(p));
+    boxes.SetColorAt(i,math.Vec3.Create(0.08,0.4+i/2048,0.95));
+}
+scene.Add(boxes);
+```
+
+- 实例使用相对 InstancedMesh 的仿射矩阵。默认矩阵为单位矩阵，颜色为白色。SetColorAt 接受线性 RGB 和可选透明度。GetMatrixAt 可读回局部矩阵。负缩放会修正正反面，法线支持非均匀缩放。
+- 每次修改矩阵只更新对应记录和包围盒树上受影响的路径。每次绘制通过 `Device.DrawInstanced`提交整批数据，每条 80 字节。当前采用整批裁剪，透明排序也以批次为单位。跨区域的大场景建议按地块分批，避免超过单帧临时缓冲区容量。
+- 实例使用静态几何，不支持独立骨骼和形变。FragmentMaterial 直接复用实例顶点着色器。自定义 ShaderMaterial 需要在 `#ifdef RK_INSTANCE` 中处理实例流，TEXCOORD31 至 TEXCOORD28 依次是矩阵四列，TEXCOORD27 是 RGBA，详见 [Mesh.hlsl](src/shaders/Mesh.hlsl)。
+- 场景树每次渲染只收集一次。父节点世界矩阵或局部变换改变时更新相应子树，法线矩阵按需计算。WorldVersion 标识节点世界矩阵版本。通过 `app.Graphics.WorldUpdates`、`Culled` 和 `ShadowCulled` 查看最近一帧的矩阵更新、主相机剔除数和全部阴影视图累计剔除数。
+- `mesh.Geometry.Bounds()` 返回局部 Min、Max、Center、Half 和 Radius。`mesh.BoundsAt(mesh.WorldMatrix())` 返回世界包围体。形变按当前权重扩展边界，蒙皮使用各关节变换后包围盒的并集。主相机和阴影相机分别裁剪，屏幕外物体仍可投影。自定义顶点位移超出几何范围时设置 `mesh.FrustumCulled = false`。
+
+```feather
+var lod = rk.LOD();
+lod.AddLevel(rk.Mesh(rk.SphereGeometry(1,48,24),material),0);
+lod.AddLevel(rk.Mesh(rk.SphereGeometry(1,12,6),material),15);
+scene.Add(lod);
+```
+
+用 AddLevel 按递增距离添加子节点，第一级从 0 开始。LOD 以节点的世界坐标到主相机的距离选级，所有阴影视图复用这个选择。默认 Hysteresis 为 0.1，上例在 15 处切换为低精度，回到 13.5 以内才恢复高精度。
+
+## 共享 glTF 资源
+
+```feather
+var asset = rk.GltfAsset(app.Device,render.GltfDocument.Load("examples/Koi.glb"));
+var first = asset.Instantiate();
+var second = asset.Instantiate();
+asset.Dispose();
+scene.Add(first);
+scene.Add(second);
+// 在不再使用时分别调用 first.Dispose() 和 second.Dispose()。
+```
+
+同一模板的实例共享几何、纹理和解码后的动画关键帧。请将这些数据视为只读。节点、材质参数、骨架、形变权重和 Mixer 各自独立。使用完模板即可释放，存活实例继续持有共享资源。模型 Dispose 会脱离父节点、停止动画并释放自身骨骼纹理。最后一个持有者释放时回收共享缓冲和纹理。手动替换的纹理或外部几何由调用方管理。Remove 仅改变层级，重复调用 LoadGltf 会分别加载资源。
+
+[性能基准与本机结果](benchmarks/README.md) 包含 D3D11 和 D3D12 的帧时间分位数、绘制次数、内存统计及画面误差。运行 `.\benchmarks\Run.ps1` 可复测。
+
+## 场景与资源
+
+| 接口 | 约定 |
+| --- | --- |
+| `Scene`、`Group`、`Mesh` | Add、Remove、Child 和 ChildCount 管理子节点。重新挂接保留局部变换。Visible 为 false 或缩放为零时跳过子树。 |
+| `Position`、`Rotation`、`Scale` | 整体赋值 math.Vec3。右手系，Y 向上，欧拉角用弧度。局部矩阵按平移、欧拉旋转、Quaternion、缩放和可选 Matrix 的顺序相乘。WorldMatrix() 返回累计矩阵。 |
+| `PerspectiveCamera(fov,near,far)` | 垂直视场角用度数。宽高比自动跟随窗口像素或离屏目标。 |
+| `OrthographicCamera(height,near,far)` | height 为世界单位。两类相机都可设置 Position、Target、Up。轨道控制按 Y 向上处理。 |
+| 几何体 | BoxGeometry、PlaneGeometry（XY）、CylinderGeometry（Y 轴）、SphereGeometry、TorusGeometry（XZ）。生成器使用 16 位索引，顶点最多 65536 个。 |
+| `MeshGeometry(render.Mesh.Load(path))` | 提取静态几何，继承 16/32 位索引格式。材质由调用方提供。需要保留层级和材质时使用 LoadGltf。 |
+| `Material(r,g,b)` | 0 到 1 的颜色、Map、Gloss、Emission、Unlit。场景直射光加半球补光和边缘光，近似 gamma 2.2，默认 AlphaMode 为 MASK，AlphaCutoff 为 0.5。另可选择 OPAQUE 或 BLEND。Opacity 乘以贴图和顶点的 Alpha。PBR 使用 StandardMaterial。 |
+| `Renderer(device,shaders)` | 在已有 Device 的 BeginFrame / EndFrame 之间调用 Render(scene,camera,target)，可组合多个 pass 和 Canvas2D。target 默认指向窗口。DrawCalls 和 ShadowDrawCalls 分别记录最近一次主场景和阴影绘制数。 |
+
+几何体在首次绘制时上传，多个 Mesh 可以共享同一份几何体。调用 Dispose() 释放其 GPU 缓冲，再次绘制会重新上传。Application.Close() 先关闭设备，再关闭窗口。交互式程序通常使用 Application.Render，它管理整帧并自动处理窗口缩放。
+
+## 验证
+
+[Test.ps1](Test.ps1) 自动查找 `tests/*Tests.fe`。默认依次运行 D3D11、D3D12 和 noop。GPU 测试读回离屏画面，noop 只检查逻辑和资源创建。无显示环境可单独选 noop，脚本会临时设置 SDL 虚拟视频驱动。
+
+```powershell
+.\Test.ps1
+.\Test.ps1 -Backend noop
+.\Test.ps1 -Backend d3d11,d3d12 -Feather $fe
+```
+
+- [RenderKitTests.fe](tests/RenderKitTests.fe) 检查几何、层级、相机、模型矩阵和自定义 HLSL。
+- [ScaleTests.fe](tests/ScaleTests.fe) 检查矩阵复用、主视图与投影裁剪、形变边界、LOD 滞回、实例颜色与投影、共享资源和 12 轮加载释放。
+- [LightingTests.fe](tests/LightingTests.fe) 检查金属度、粗糙度、环境旋转、法线、遮蔽、曝光、Bloom 阈值和尺寸变化。
+- [PunctualTests.fe](tests/PunctualTests.fe) 检查灯光导入、锥角、衰减、阴影预算、六面投影、级联交界和相机微移。用 Blender 5.3.1 在独立后台进程执行 `blender --background --factory-startup --python tests/ExportLights.py` 可重新生成 [Punctual.gltf](tests/Punctual.gltf)。
+- [SceneTests.fe](tests/SceneTests.fe) 检查多场景选择、相机、共享网格和材质、GLB 内嵌图片、透明排序、镂空投影、遮挡物移动和软阴影边缘。
+- [AnimationTests.fe](tests/AnimationTests.fe) 检查独立混合器、三种插值、倒放与循环、连续交叉淡入淡出、分层权重、手写轨道，以及两个 Direct3D 后端上的帆船位移和首尾像素。
+- [DeformTests.fe](tests/DeformTests.fe) 验证逆绑定矩阵、关节混合、UV1、形变初值、实例隔离、片段合并、阴影位置与自定义片元材质。

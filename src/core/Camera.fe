@@ -1,0 +1,98 @@
+import math;
+import window;
+
+// Feather's projection matrices map Z to [-1,1]. Other backends need z' = (z+w)/2.
+var depth01 = math.Mat4.FromArray([1,0,0,0, 0,1,0,0, 0,0,0.5,0, 0,0,0.5,1]);
+
+export class Camera {
+    var Position: math.Vec3;
+    var Target: math.Vec3;
+    var Up: math.Vec3;
+
+    def Camera() {
+        this.Position = math.Vec3.Create(0, 0, 5);
+        this.Target = math.Vec3.Zero();
+        this.Up = math.Vec3.UnitY();
+    }
+
+    var Aspect = 0;
+    var Near = 0.05;
+    var Far = 500;
+    var Fov = 45;
+    var OrthoHeight = 0;
+
+    def View() { return math.Mat4.LookAt(this.Position, this.Target, this.Up); }
+
+    def Projection(aspect: number, homogeneousDepth: bool) {
+        if (this.Aspect != 0) { aspect = this.Aspect; }
+        if (aspect <= 0 || (this.OrthoHeight == 0 && this.Near <= 0) || this.Far <= this.Near || this.OrthoHeight < 0) {
+            throw Error("invalid camera frustum");
+        }
+        var p: math.Mat4;
+        if (this.OrthoHeight > 0) {
+            var h = this.OrthoHeight * 0.5;
+            p = math.Mat4.Ortho(-h*aspect, h*aspect, -h, h, this.Near, this.Far);
+        } else {
+            p = math.Mat4.Perspective(math.Radians(this.Fov), aspect, this.Near, this.Far);
+        }
+        if (homogeneousDepth) { return p; }
+        return depth01.Mul(p);
+    }
+}
+
+export class Orbit {
+    var CameraRef: Camera;
+    var MinDistance = 0.25;
+    var MaxDistance = 100;
+    private var drag: number;
+
+    def Orbit(camera: Camera) { this.CameraRef = camera; }
+
+    def Rotate(dx: number, dy: number) {
+        var c = this.CameraRef;
+        var v = c.Position.Sub(c.Target);
+        var r = v.Length();
+        if (r == 0) { return; }
+        var yaw = math.Atan2(v.X, v.Z) - dx * 0.007;
+        var pitch = math.Clamp(math.Asin(math.Clamp(v.Y/r,-1,1)) + dy * 0.007, -1.54, 1.54);
+        var h = r * math.Cos(pitch);
+        c.Position = c.Target.Add(math.Vec3.Create(h*math.Sin(yaw), r*math.Sin(pitch), h*math.Cos(yaw)));
+    }
+
+    def Zoom(delta: number) {
+        var c = this.CameraRef;
+        var factor = math.Exp(-0.12 * delta);
+        if (c.OrthoHeight > 0) {
+            c.OrthoHeight = math.Clamp(c.OrthoHeight * factor, this.MinDistance, this.MaxDistance);
+        } else {
+            var v = c.Position.Sub(c.Target);
+            c.Position = c.Target.Add(v.Normalize().Scale(math.Clamp(v.Length()*factor, this.MinDistance, this.MaxDistance)));
+        }
+    }
+
+    def Pan(dx: number, dy: number, height: number) {
+        if (height <= 0) { return; }
+        var c = this.CameraRef;
+        var v = c.Position.Sub(c.Target);
+        var span = c.OrthoHeight;
+        if (span == 0) { span = 2 * v.Length() * math.Tan(math.Radians(c.Fov)*0.5); }
+        var right = c.Up.Cross(v).Normalize();
+        var up = v.Cross(right).Normalize();
+        var shift = right.Scale(-dx*span/height).Add(up.Scale(dy*span/height));
+        c.Target = c.Target.Add(shift);
+        c.Position = c.Position.Add(shift);
+    }
+
+    def Handle(e: window.WindowEvent, height: number) {
+        if (e.Type == window.WindowEvent.Kind.FocusLost) { this.drag = 0; }
+        if (!(e is window.MouseEvent)) { return; }
+        var m = e as window.MouseEvent;
+        if (m.Type == window.WindowEvent.Kind.MouseDown) { this.drag = m.Button; }
+        if (m.Type == window.WindowEvent.Kind.MouseUp && m.Button == this.drag) { this.drag = 0; }
+        if (m.Type == window.WindowEvent.Kind.MouseWheel) { this.Zoom(m.DeltaY); }
+        if (m.Type == window.WindowEvent.Kind.MouseMove) {
+            if (this.drag == 1) { this.Rotate(m.DeltaX, m.DeltaY); }
+            if (this.drag == 3) { this.Pan(m.DeltaX, m.DeltaY, height); }
+        }
+    }
+}

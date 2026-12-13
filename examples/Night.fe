@@ -1,0 +1,124 @@
+import rk from "../src/RenderKit";
+import math;
+import render;
+import os;
+import stdio;
+
+def Lantern(scene: rk.Scene) {
+    var lamp = rk.PointLight();
+    lamp.Color = math.Vec3.Create(1,0.39,0.09);
+    lamp.Intensity = 3.5;
+    lamp.Range = 2.8;
+    lamp.Position = math.Vec3.Create(1.19,1.03,2.9);
+    lamp.Shadow = rk.Shadow();
+    lamp.Shadow.Resolution = 256;
+    lamp.Shadow.Bias = 0.001;
+    scene.Add(lamp);
+    var metal = rk.StandardMaterial(0.25,0.24,0.32,0.45,0.35);
+    var pole = rk.Mesh(rk.CylinderGeometry(0.035,0.52,12),metal);
+    pole.Position = math.Vec3.Create(0,-0.35,0);
+    lamp.Add(pole);
+    var glow = rk.StandardMaterial(1,0.68,0.25);
+    glow.Emission = 7;
+    var glass = rk.Mesh(rk.CylinderGeometry(0.085,0.2,12),glow);
+    glass.CastShadow = false;
+    glass.Name = "Lantern";
+    lamp.Add(glass);
+    var cap = rk.Mesh(rk.CylinderGeometry(0.115,0.04,12),metal);
+    cap.Position = math.Vec3.Create(0,0.12,0);
+    lamp.Add(cap);
+    return lamp;
+}
+
+def main() {
+    var args = os.Args();
+    var backend = "d3d11";
+    if (args.Length>2) { backend = args[2]; }
+    var app = rk.Application(1200,760,"RenderKit   /   Night Harbor    D  Debug    S  Shadows    L  Lantern    A  Pause",backend);
+    try {
+        var scene = rk.Scene();
+        scene.Hdr = true;
+        scene.Bloom = 0.53;
+        scene.BloomThreshold = 0.58;
+        scene.Environment = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
+        scene.EnvironmentIntensity = 0.055;
+        var moon = rk.DirectionalLight();
+        moon.Direction = math.Vec3.Create(0.65,-1,0.45);
+        moon.Color = math.Vec3.Create(0.24,0.51,1);
+        moon.Intensity = 1.3;
+        moon.Shadow = rk.Shadow();
+        moon.Shadow.Cascades = 3;
+        moon.Shadow.MaxDistance = 23;
+        scene.Add(moon);
+
+        var beam = rk.SpotLight();
+        beam.Color = math.Vec3.Create(1,0.72,0.32);
+        beam.Intensity = 82;
+        beam.Range = 8;
+        beam.InnerAngle = 0.13;
+        beam.OuterAngle = 0.32;
+        beam.Shadow = rk.Shadow();
+        beam.Shadow.Resolution = 512;
+        beam.Shadow.Bias = 0.00016;
+        scene.Add(beam);
+        var lamp = Lantern(scene);
+
+        var skylight = rk.DirectionalLight();
+        skylight.Direction = math.Vec3.Create(0.32,-0.24,-1);
+        skylight.Color = math.Vec3.Create(0.35,0.56,1);
+        skylight.Intensity = 0.84;
+        scene.Add(skylight);
+        var beacon = rk.PointLight();
+        beacon.Position = math.Vec3.Create(-0.56,3.88,0.46);
+        beacon.Intensity = 1.15;
+        beacon.Range = 1.5;
+        beacon.Color = math.Vec3.Create(1,0.42,0.1);
+        scene.Add(beacon);
+        var window = rk.PointLight();
+        window.Color = math.Vec3.Create(1,0.28,0.06);
+        window.Intensity = 0.94;
+        window.Range = 1.7;
+        window.Position = math.Vec3.Create(1.18,1.08,1);
+        scene.Add(window);
+        var harbor = rk.LoadGltf(app.Device,"examples/Harbor.glb");
+        scene.Add(harbor);
+        harbor.Mixer.Play(harbor.Animations[0]);
+
+        var sea = rk.FragmentMaterial(app.Device,stdio.IO.ReadAllText("examples/NightSea.hlsl"));
+        var floor = rk.Mesh(rk.PlaneGeometry(100,100),sea);
+        floor.Rotation = math.Vec3.Create(-math.Pi/2,0,0);
+        floor.Position = math.Vec3.Create(0,-0.52,0);
+        floor.CastShadow = false;
+        scene.Add(floor);
+        var camera = rk.OrthographicCamera(7.6);
+        camera.Position = math.Vec3.Create(5.2,6.6,10);
+        camera.Target = math.Vec3.Create(0,1.7,0);
+        var controls = rk.OrbitControls(camera);
+        var capture = args.Length>=2 && args[0]=="capture";
+        var seconds = 0;
+        while (capture || app.Poll(controls)) {
+            if (app.WasPressed("S")) { scene.ShadowBudget = 12-scene.ShadowBudget; }
+            if (app.WasPressed("D")) { scene.ShadowDebug = (scene.ShadowDebug+1)%4; }
+            if (app.WasPressed("L")) { lamp.Visible = !lamp.Visible; }
+            if (app.WasPressed("A")) { harbor.Mixer.Paused = !harbor.Mixer.Paused; }
+            if (!harbor.Mixer.Paused && !capture) { seconds += app.DeltaTime; }
+            harbor.Mixer.Update(app.DeltaTime);
+            sea.SetVec4("u_tide",seconds);
+            var angle = seconds*0.72+0.1;
+            var radial = math.Vec3.Create(math.Sin(angle),0,math.Cos(angle));
+            beam.Position = math.Vec3.Create(-0.72,3.89,-0.15).Add(radial.Scale(0.78));
+            beam.Direction = radial.Add(math.Vec3.Create(0,-1.55,0));
+            if (capture) {
+                harbor.Mixer.Seek(0);
+                var target = render.RenderTarget.Create(app.Device,2400,1520);
+                app.Device.BeginFrame();
+                try { app.Graphics.Render(scene,camera,target); }
+                finally { app.Device.EndFrame(); }
+                target.ReadImage().SampleRect(0,0,2400,1520,1200,760).SavePng(args[1]);
+                target.Dispose();
+                break;
+            }
+            app.Render(scene,camera);
+        }
+    } finally { app.Close(); }
+}

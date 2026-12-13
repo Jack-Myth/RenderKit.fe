@@ -1,0 +1,1068 @@
+import math;
+import json;
+import gltf from "./core/Gltf";
+import anim from "./core/Animation";
+import window;
+import render;
+import stdio;
+import time;
+import shadow from "./core/Shadow";
+import lighting from "./core/Lighting";
+import geo from "./core/Geometry";
+import spatial from "./core/Bounds";
+import cam from "./core/Camera";
+
+export class PerspectiveCamera extend cam.Camera {
+    def PerspectiveCamera(fov = 45, near = 0.05, far = 500) {
+        this.Fov = fov;
+        this.Near = near;
+        this.Far = far;
+    }
+}
+
+export class OrthographicCamera extend cam.Camera {
+    def OrthographicCamera(height = 6, near = 0.05, far = 500) {
+        if (height <= 0) { throw Error("expected positive view height"); }
+        this.OrthoHeight = height;
+        this.Near = near;
+        this.Far = far;
+    }
+}
+
+export class OrbitControls extend cam.Orbit {
+    def OrbitControls(camera: cam.Camera) { super(camera); }
+}
+
+export def PlaneGeometry(width = 1, height = 1) { return geo.Plane(width, height); }
+export def BoxGeometry(width = 1, height = 1, depth = 1) { return geo.Box(width, height, depth); }
+export def CylinderGeometry(radius = 1, height = 1, sides = 48) { return geo.Cylinder(radius,height,sides); }
+export def SphereGeometry(radius = 1, sides = 48, rows = 24) {
+    return geo.RoundSurface(0, radius, sides, rows);
+}
+export def TorusGeometry(radius = 1, tube = 0.12, sides = 64, rows = 16) {
+    if (radius <= tube || rows < 3) { throw Error("invalid torus dimensions"); }
+    return geo.RoundSurface(radius, tube, sides, rows);
+}
+
+export def MeshGeometry(mesh: render.Mesh) {
+    return geo.FromMesh(mesh);
+}
+
+export class Material {
+    var Color: math.Vec3;
+    var Map: render.Texture;
+    var Unlit = false;
+    var Name: string;
+    var UV1Mask = 0;
+    var AlphaMode = "MASK";
+    var AlphaCutoff = 0.5;
+    var Opacity = 1;
+    var DoubleSided = true;
+    var Gloss = 0.25;
+    var Emission = 0;
+
+    def Material(r = 1, g = 1, b = 1) { this.Color = math.Vec3.Create(r,g,b); }
+}
+
+export class StandardMaterial extend Material {
+    var Metalness = 0;
+    var Roughness = 0.5;
+    var OrmMap: render.Texture;
+    var NormalMap: render.Texture;
+    var NormalScale = 1;
+    var OcclusionMap: render.Texture;
+    var OcclusionStrength = 1;
+    var EmissiveMap: render.Texture;
+    var Emissive: math.Vec3;
+
+    def StandardMaterial(r = 1, g = 1, b = 1, metalness = 0, roughness = 0.5) {
+        super(r,g,b);
+        this.Emissive = math.Vec3.Zero();
+        this.Metalness = metalness;
+        this.Roughness = roughness;
+    }
+}
+
+// Compile once. The default vertex shader exposes UV0, world normal and world position.
+export class ShaderMaterial extend Material {
+    private var pass: lighting.SurfacePass;
+    private var device: render.Device;
+    private var parameters: Array<render.Uniform> = [];
+    private var values: Array<Array<number>> = [];
+
+    def ShaderMaterial(device: render.Device, vertex: string, fragment: string) {
+        this.device = device;
+        this.pass = lighting.SurfacePass(device,vertex,fragment);
+        this.pass.Prepare(false);
+    }
+
+    def SetVec4(name: string, x: number, y = 0, z = 0, w = 0) {
+        for (var i = 0; i < this.parameters.Length; i += 1) {
+            if (this.parameters[i].Name == name) {
+                if (this.parameters[i].Type != "Vec4" || this.parameters[i].Count != 1) {
+                    throw Error("expected a single Vec4");
+                }
+                this.values[i] = [x,y,z,w];
+                return;
+            }
+        }
+        this.Set(render.Uniform.Create(this.device,name,"Vec4"),[x,y,z,w]);
+    }
+
+    def Bind(skin: bool, instanced: bool) {
+        this.pass.Bind(skin,this.AlphaMode == "BLEND",instanced);
+        for (var i = 0; i < this.parameters.Length; i += 1) {
+            this.device.SetUniform(this.parameters[i],this.values[i]);
+        }
+    }
+
+    def Set(uniform: render.Uniform, value: Array<number>) {
+        var i = this.parameters.IndexOf(uniform);
+        if (i < 0) {
+            this.parameters.Add(uniform);
+            this.values.Add(value);
+        } else {
+            this.values[i] = value;
+        }
+    }
+}
+
+export def FragmentMaterial(device: render.Device, fragment: string, shaders = "src/shaders") {
+    return ShaderMaterial(device,lighting.Source(shaders,"Mesh"),fragment);
+}
+
+export class Group extend anim.Transform {
+    var Name: string;
+    var CastShadow = true;
+    var ReceiveShadow = true;
+    var Visible = true;
+    private var parent: Group;
+    private var children: Array<Group> = [];
+
+    def ChildCount() { return this.children.Length; }
+    def Child(index: number) { return this.children[index]; }
+
+    def Add(child: Group) {
+        if (child == null) { throw Error("expected a child"); }
+        var ancestor = this;
+        while (ancestor != null) {
+            if (ancestor == child) { throw Error("cycle in scene graph"); }
+            ancestor = ancestor.parent;
+        }
+        if (child.parent == this) { return; }
+        if (child.parent != null) { child.parent.Remove(child); }
+        this.children.Add(child);
+        child.parent = this;
+    }
+
+    def Detach() {
+        if (this.parent!=null) { this.parent.Remove(this); }
+    }
+
+    def Remove(child: Group) {
+        var index = this.children.IndexOf(child);
+        if (index >= 0) {
+            this.children.RemoveAt(index);
+            child.parent = null;
+        }
+    }
+
+    // Feather math objects are immutable. Replacing a local component or the
+    // parent's world matrix invalidates this node, including after reparenting.
+    private var lastParent: math.Mat4;
+    private var lastPosition: math.Vec3;
+    private var lastRotation: math.Vec3;
+    private var lastScale: math.Vec3;
+    private var lastQuaternion: math.Quat;
+    private var lastMatrix: math.Mat4;
+    private var world: math.Mat4;
+    private var normal: math.Mat4;
+    var WorldVersion: number;
+
+    def UpdateWorld(parentWorld: math.Mat4): math.Mat4 {
+        if (this.world==null || parentWorld!=this.lastParent || this.Position!=this.lastPosition ||
+            this.Rotation!=this.lastRotation || this.Scale!=this.lastScale ||
+            this.Quaternion!=this.lastQuaternion || this.Matrix!=this.lastMatrix) {
+            var next = this.LocalMatrix();
+            if (parentWorld!=null) { next = parentWorld.Mul(next); }
+            this.lastParent = parentWorld;
+            this.lastPosition = this.Position;
+            this.lastRotation = this.Rotation;
+            this.lastScale = this.Scale;
+            this.lastQuaternion = this.Quaternion;
+            this.lastMatrix = this.Matrix;
+            this.world = next;
+            this.normal = null;
+            this.WorldVersion += 1;
+        }
+        return this.world;
+    }
+
+    def WorldMatrix(): math.Mat4 {
+        if (this.parent == null) { return this.UpdateWorld(null); }
+        return this.UpdateWorld(this.parent.WorldMatrix());
+    }
+
+    def NormalMatrix() {
+        var m = this.WorldMatrix();
+        if (this.normal==null) { this.normal = m.Inverse().Transpose(); }
+        return this.normal;
+    }
+}
+
+export class LOD extend Group {
+    private var distances: Array<number> = [];
+    private var levels: Array<Group> = [];
+    var Hysteresis = 0.1;
+    var Level = -1;
+
+    def AddLevel(child: Group, distance: number) {
+        if (!math.IsFinite(distance) || this.levels.Contains(child) ||
+            (this.levels.Length==0 && distance!=0) ||
+            (this.levels.Length>0 && distance<=this.distances[this.distances.Length-1])) {
+            throw Error("LOD levels must start at zero and increase");
+        }
+        this.Add(child);
+        this.levels.Add(child);
+        this.distances.Add(distance);
+        this.Level = -1;
+    }
+
+    def Select(distance: number): Group {
+        if (this.Hysteresis<0 || this.Hysteresis>=1 || this.levels.Length==0) { throw Error("invalid LOD"); }
+        var i = this.Level;
+        if (i<0) { i = 0; }
+        while (i+1<this.levels.Length && distance>=this.distances[i+1]) { i += 1; }
+        while (i>0 && distance<this.distances[i]*(1-this.Hysteresis)) { i -= 1; }
+        this.Level = i;
+        if (this.levels[i]!=this.Child(i)) { throw Error("LOD hierarchy changed outside AddLevel"); }
+        return this.levels[i];
+    }
+}
+
+export def AnimationClip(name = "") {
+    var clip = anim.Clip();
+    clip.Name = name;
+    return clip;
+}
+
+export def CombineClips(name: string, clips: Array<anim.Clip>) {
+    var result = AnimationClip(name);
+    for (var i=0; i<clips.Length; i+=1) { result.Include(clips[i]); }
+    return result;
+}
+
+export def AnimationMixer() { return anim.Mixer(); }
+
+export class Shadow extend shadow.Settings {}
+
+// Local emission axis. Transforming a parent also aims its light children.
+export class Light extend Group {
+    def Light() {
+        super();
+        this.Color = math.Vec3.One();
+        this.Direction = math.Vec3.Create(0,0,-1);
+        this.OuterAngle = math.Pi/4;
+    }
+    var Color: math.Vec3;
+    var Intensity = 1;
+    var Direction: math.Vec3;
+    var Range = 0;
+    var InnerAngle = 0;
+    var OuterAngle: number;
+    var Shadow: Shadow;
+
+    def Validate() {
+        if (this.Intensity<0 || this.Range<0 || this.Color.X<0 || this.Color.Y<0 || this.Color.Z<0) {
+            throw Error("invalid light intensity, range or color");
+        }
+        if (this.InnerAngle<0 || this.InnerAngle>=this.OuterAngle || this.OuterAngle>math.Pi/2) {
+            throw Error("expected 0 <= inner < outer <= pi/2");
+        }
+    }
+}
+
+export class DirectionalLight extend Light {}
+export class PointLight extend Light {}
+export class SpotLight extend Light {}
+
+export class Scene extend Group {
+    var ShadowBudget = 12;
+    // One-based active light index. Zero disables the shadow coverage overlay.
+    var ShadowDebug = 0;
+    var Background: Array<number> = [];
+    var Environment: render.Texture;
+    var EnvironmentIntensity = 1;
+    var EnvironmentRotation = 0;
+    var Hdr = false;
+    var Exposure = 1;
+    var Bloom = 0;
+    var BloomThreshold = 1;
+
+    def Scene() {
+        this.Background = [0.045,0.065,0.12,1];
+    }
+}
+
+// One palette per skinned node, shared by all of its primitives and both passes.
+export class Skeleton {
+    var Joints: Array<Group> = [];
+    var InverseBind: Array<math.Mat4> = [];
+    private var matrices: ByteBuffer;
+    private var palette: render.Texture;
+    private var stamp: number;
+
+    def Skeleton(joints: Array<Group>, inverseBind: Array<math.Mat4>) {
+        if (joints.Length == 0 || joints.Length != inverseBind.Length) { throw Error("invalid skeleton"); }
+        this.Joints = joints;
+        this.InverseBind = inverseBind;
+        this.matrices = ByteBuffer(64*joints.Length);
+    }
+
+    def Update(d: render.Device, world: math.Mat4, frame: number) {
+        if (this.stamp != frame || this.palette == null || this.palette.IsDisposed()) {
+            var inverse = world.Inverse();
+            for (var i=0; i<this.Joints.Length; i+=1) {
+                var bone = inverse.Mul(this.Joints[i].WorldMatrix()).Mul(this.InverseBind[i]);
+                bone.WriteToBuffer(this.matrices,64*i);
+            }
+            if (this.palette == null || this.palette.IsDisposed()) {
+                this.palette = render.Texture.Create(d,4,this.Joints.Length,"RGBA32F",this.matrices,
+                    {MinFilter:"point",MagFilter:"point"});
+            } else { this.palette.Update(0,0,4,this.Joints.Length,this.matrices); }
+            this.stamp = frame;
+        }
+        return this.palette;
+    }
+
+    // Normalized joint weights produce convex combinations of these boxes.
+    def WorldBounds(local: spatial.Bounds) {
+        var result: spatial.Bounds;
+        for (var i=0; i<this.Joints.Length; i+=1) {
+            var b = local.Transform(this.Joints[i].WorldMatrix().Mul(this.InverseBind[i]));
+            if (i==0) { result = b; }
+            else { result = result.Merge(b); }
+        }
+        return result;
+    }
+
+    def Dispose() { if (this.palette != null) { this.palette.Dispose(); } }
+}
+
+export class Mesh extend Group {
+    var Skin: Skeleton;
+    var FirstIndex = 0;
+    var IndexCount = -1;
+    var Geometry: geo.Geometry;
+    var Surface: Material;
+
+    var FrustumCulled = true;
+    private var lastWorld: math.Mat4;
+    private var lastGeometry: geo.Geometry;
+    private var bounds: spatial.Bounds;
+    private var parity: number;
+    private var parityWorld: math.Mat4;
+
+    def Winding(m: math.Mat4) {
+        if (this.parityWorld!=m) {
+            this.parityWorld = m;
+            var x = m.TransformDirection(math.Vec3.UnitX());
+            var y = m.TransformDirection(math.Vec3.UnitY());
+            var z = m.TransformDirection(math.Vec3.UnitZ());
+            this.parity = math.Sign(x.Cross(y).Dot(z));
+        }
+        return this.parity;
+    }
+
+    def BoundsAt(m: math.Mat4): spatial.Bounds {
+        var g = this.Geometry;
+        if (this.Skin!=null) { return this.Skin.WorldBounds(g.DeformedBounds(this.Weights)); }
+        if (g.MorphCount!=0) { return g.DeformedBounds(this.Weights).Transform(m); }
+        if (this.lastWorld!=m || this.lastGeometry!=g) {
+            this.bounds = g.Bounds().Transform(m);
+            this.lastWorld = m;
+            this.lastGeometry = g;
+        }
+        return this.bounds;
+    }
+
+    def Mesh(geometry: geo.Geometry, material: Material) {
+        this.Geometry = geometry;
+        this.Weights.SetLength(geometry.MorphCount);
+        this.Surface = material;
+    }
+}
+
+// Each entry is a column-major matrix followed by linear RGBA. A dirty path
+// in the box tree is recomputed once even when many entries change together.
+export class InstancedMesh extend Mesh {
+    private var data: ByteBuffer;
+    private var matrices: Array<math.Mat4> = [];
+    private var tree: Array<spatial.Bounds> = [];
+    private var base = 1;
+    private var estimate: spatial.Bounds;
+    private var previous: math.Mat4;
+    private var source: geo.Geometry;
+
+    def InstancedMesh(geometry: geo.Geometry, material: Material, count: number) {
+        super(geometry,material);
+        if (count<1 || count!=math.Floor(count) || geometry.MorphCount!=0 || geometry.RequiredJoints!=0) {
+            throw Error("expected positive instance count and static geometry");
+        }
+        this.source = geometry;
+        this.data = ByteBuffer(count*80);
+        this.matrices.SetLength(count);
+        while (this.base<count) { this.base *= 2; }
+        this.tree.SetLength(this.base*2);
+        var identity = math.Mat4.Identity();
+        var white = math.Vec4.Create(1,1,1,1);
+        for (var i=0; i<count; i+=1) {
+            this.matrices[i] = identity;
+            identity.WriteToBuffer(this.data,i*80);
+            white.WriteToBuffer(this.data,i*80+64);
+        }
+    }
+
+    def Count() { return this.matrices.Length; }
+
+    private def CheckIndex(index: number) {
+        if (index<0 || index>=this.Count() || index!=math.Floor(index)) { throw Error("invalid instance index"); }
+    }
+
+    def SetColorAt(index: number, rgb: math.Vec3, opacity = 1) {
+        this.CheckIndex(index);
+        math.Vec4.Create(rgb.X,rgb.Y,rgb.Z,opacity).WriteToBuffer(this.data,index*80+64);
+    }
+
+    def SetMatrixAt(index: number, local: math.Mat4) {
+        this.CheckIndex(index);
+        if (local.Get(3,0)!=0 || local.Get(3,1)!=0 || local.Get(3,2)!=0 || local.Get(3,3)!=1) {
+            throw Error("expected affine instance matrix");
+        }
+        local.WriteToBuffer(this.data,index*80);
+        this.matrices[index] = local;
+        var node = this.base+index;
+        while (node>0 && this.tree[node]!=null) {
+            this.tree[node] = null;
+            node = math.Floor(node/2);
+        }
+    }
+
+    def GetMatrixAt(index: number) {
+        this.CheckIndex(index);
+        return this.matrices[index];
+    }
+
+    private def Box(node: number): spatial.Bounds {
+        if (this.tree[node]!=null) { return this.tree[node]; }
+        if (node>=this.base) {
+            var index = node-this.base;
+            if (index>=this.Count()) { return null; }
+            this.tree[node] = this.source.Bounds().Transform(this.matrices[index]);
+        } else {
+            var left = this.Box(node*2);
+            if (left==null) { return null; }
+            var right = this.Box(node*2+1);
+            if (right==null) { this.tree[node] = left; }
+            else { this.tree[node] = left.Merge(right); }
+        }
+        return this.tree[node];
+    }
+
+    override def BoundsAt(m: math.Mat4): spatial.Bounds {
+        if (this.previous!=m || this.tree[1]==null) {
+            this.estimate = this.Box(1).Transform(m);
+            this.previous = m;
+        }
+        return this.estimate;
+    }
+
+    def Submit(device: render.Device) {
+        if (this.Geometry!=this.source || this.Skin!=null) {
+            throw Error("InstancedMesh requires its original static geometry");
+        }
+        device.DrawInstanced(this.Count(),80,this.data);
+    }
+}
+
+// Cameras are resolved against the current node hierarchy, including any transform
+// applied to the model after loading.
+export class GltfModel extend Group {
+    var Lights: Array<Light> = [];
+    var Animations: Array<anim.Clip> = [];
+    var Mixer: anim.Mixer = anim.Mixer();
+    var Warnings: Array<string> = [];
+    var CameraNodes: Array<Group> = [];
+    var CameraData: Array = [];
+    private var shared: gltf.Assets;
+    private var skeletons: Array<Skeleton> = [];
+
+    def Hold(a: gltf.Assets) {
+        a.Retain();
+        this.shared = a;
+    }
+
+    def OwnSkin(skin: Skeleton) { this.skeletons.Add(skin); }
+
+    def Dispose() {
+        if (this.shared==null) { return; }
+        this.Detach();
+        this.Visible = false;
+        this.Mixer.Stop();
+        for (var i=0; i<this.skeletons.Length; i+=1) { this.skeletons[i].Dispose(); }
+        this.shared.Release();
+        this.shared = null;
+    }
+
+    def Camera(index = 0) {
+        return gltf.Camera(this.CameraData[index] as object,this.CameraNodes[index].WorldMatrix());
+    }
+}
+
+def Srgb(linear: number) {
+    if (linear <= 0.0031308) { return 12.92*linear; }
+    return 1.055*math.Pow(linear,1/2.4)-0.055;
+}
+
+def ImportMaterial(assets: gltf.Assets, data: object) {
+    var p = gltf.Object(data,"pbrMetallicRoughness");
+    var m = StandardMaterial();
+    m.Name = gltf.Text(data,"name");
+    var factor = gltf.List(p,"baseColorFactor");
+    if (factor.Length != 0) {
+        if (factor.Length != 4) { throw Error("invalid base color"); }
+        m.Color = math.Vec3.Create(Srgb(factor[0] as number),Srgb(factor[1] as number),Srgb(factor[2] as number));
+        m.Opacity = factor[3] as number;
+    }
+    m.UV1Mask = assets.TexCoord(p,"baseColorTexture")+2*assets.TexCoord(p,"metallicRoughnessTexture")
+              + 4*assets.TexCoord(data,"normalTexture")+8*assets.TexCoord(data,"occlusionTexture")
+              + 16*assets.TexCoord(data,"emissiveTexture");
+    m.Map = assets.Texture(p,"baseColorTexture");
+    m.Metalness = gltf.Number(p,"metallicFactor",1);
+    m.Roughness = gltf.Number(p,"roughnessFactor",1);
+    m.OrmMap = assets.Texture(p,"metallicRoughnessTexture");
+    m.NormalMap = assets.Texture(data,"normalTexture");
+    m.NormalScale = gltf.Number(gltf.Object(data,"normalTexture"),"scale",1);
+    m.OcclusionMap = assets.Texture(data,"occlusionTexture");
+    m.OcclusionStrength = gltf.Number(gltf.Object(data,"occlusionTexture"),"strength",1);
+    if (m.OcclusionMap == null) { m.OcclusionStrength = 0; }
+    var ext = gltf.Object(data,"extensions");
+    var glow = gltf.Object(ext,"KHR_materials_emissive_strength");
+    m.Emissive = gltf.Vector(data,"emissiveFactor",math.Vec3.Zero()).Scale(gltf.Number(glow,"emissiveStrength",1));
+    m.EmissiveMap = assets.Texture(data,"emissiveTexture");
+    m.Unlit = !(json.GetOrDefault(ext,"KHR_materials_unlit") is null);
+    m.DoubleSided = json.GetOrDefault(data,"doubleSided",false) as bool;
+    m.AlphaMode = gltf.Text(data,"alphaMode","OPAQUE");
+    m.AlphaCutoff = gltf.Number(data,"alphaCutoff",0.5);
+    return m;
+}
+
+def ImportLight(root: object, ext: object): Light {
+    var table = gltf.Object(gltf.Object(root,"extensions"),"KHR_lights_punctual");
+    var lights = gltf.List(table,"lights");
+    var id = gltf.Number(ext,"light",-1);
+    if (id<0 || id!=math.Floor(id) || id>=lights.Length) { throw Error("invalid glTF light index"); }
+    var src = lights[id] as object;
+    var kind = gltf.Text(src,"type");
+    var light: Light;
+    if (kind=="directional") { light = DirectionalLight(); }
+    else if (kind=="point") { light = PointLight(); }
+    else if (kind=="spot") {
+        light = SpotLight();
+        var cone = gltf.Object(src,"spot");
+        light.InnerAngle = gltf.Number(cone,"innerConeAngle");
+        light.OuterAngle = gltf.Number(cone,"outerConeAngle",math.Pi/4);
+    } else { throw Error("unsupported glTF light type "+kind); }
+    light.Name = gltf.Text(src,"name");
+    light.Color = gltf.Vector(src,"color",math.Vec3.One());
+    light.Intensity = gltf.Number(src,"intensity",1);
+    if (kind!="directional" && !(json.GetOrDefault(src,"range") is null)) {
+        light.Range = gltf.Number(src,"range");
+        if (light.Range<=0) { throw Error("invalid glTF light range"); }
+    }
+    light.Validate();
+    return light;
+}
+
+class Importer {
+    var Model: GltfModel;
+    private var assets: gltf.Assets;
+    private var materials: Array<StandardMaterial> = [];
+    private var nodes: Array<anim.Transform> = [];
+
+    def Importer(a: gltf.Assets) {
+        this.assets = a;
+        this.Model = GltfModel();
+        this.Model.Name = a.Name;
+        this.Model.Warnings = a.Warnings;
+        this.nodes.SetLength(a.Nodes.Length);
+        this.materials.SetLength(a.Materials.Length+1);
+        this.materials[0] = ImportMaterial(a,object());
+        if (a.Nodes.Length == 0 && a.Roots.Length == 0 && a.LooseMeshes > 0) {
+            for (var i=0; i<a.LooseMeshes; i+=1) {
+                var node = Group();
+                this.Model.Add(node);
+                this.Attach(node,i,object());
+            }
+        } else {
+            for (var i=0; i<a.Roots.Length; i+=1) { this.AddNode(this.Model,a.Roots[i] as number,0); }
+        }
+        // Resolve joints only after all roots have been visited. Joint nodes can follow the mesh.
+        for (var i=0; i<this.nodes.Length; i+=1) {
+            if (this.nodes[i] == null) { continue; }
+            var src = a.Nodes[i] as object;
+            var skin = gltf.Number(src,"skin",-1);
+            if (skin != -1) { this.LinkSkin(this.nodes[i] as Group,src,skin); }
+        }
+        this.Model.Animations = anim.ReadClips(a,this.nodes);
+        this.Model.Hold(a);
+    }
+
+    private def LinkSkin(node: Group, src: object, index: number): void {
+        var skin = gltf.List(this.assets.Root,"skins")[index] as object;
+        var ids = gltf.List(skin,"joints");
+        var joints: Array<Group> = [];
+        var binds: Array<math.Mat4> = [];
+        var matrices = gltf.Number(skin,"inverseBindMatrices",-1);
+        var values: Array<number> = [];
+        if (matrices != -1) {
+            values = this.assets.KeyData(matrices,"MAT4");
+            if (values.Length < ids.Length*16) { throw Error("missing inverse bind matrices"); }
+        }
+        for (var i=0; i<ids.Length; i+=1) {
+            var joint = this.nodes[ids[i] as number] as Group;
+            if (joint == null || joints.Contains(joint)) { throw Error("invalid glTF skin joint"); }
+            joints.Add(joint);
+            if (matrices == -1) { binds.Add(math.Mat4.Identity()); }
+            else { binds.Add(math.Mat4.FromArray(values.Slice(i*16,16))); }
+        }
+        var skeleton = Skeleton(joints,binds);
+        this.Model.OwnSkin(skeleton);
+        var indexMesh = src.mesh as number;
+        var shape = this.assets.GetShape(indexMesh);
+        var data = gltf.List(this.assets.Root,"meshes")[indexMesh] as object;
+        var primitives = data.primitives as Array;
+        for (var i=0; i<primitives.Length; i+=1) {
+            var attrs = (primitives[i] as object).attributes as object;
+            if (json.GetOrDefault(attrs,"JOINTS_0") is null) { throw Error("skinned primitive has no joints"); }
+        }
+        if (shape.Geometry.RequiredJoints == 0 || shape.Geometry.RequiredJoints>joints.Length) {
+            throw Error("glTF joint indices do not match skin");
+        }
+        for (var i=0; i<shape.Parts.Length; i+=1) {
+            var mesh = node.Child(i) as Mesh;
+            mesh.Skin = skeleton;
+        }
+    }
+
+    private def Attach(node: Group, index: number, src: object): void {
+        var shape = this.assets.GetShape(index);
+        var data = gltf.List(this.assets.Root,"meshes")[index] as object;
+        var defaults = gltf.List(src,"weights");
+        if (defaults.Length == 0) { defaults = gltf.List(data,"weights"); }
+        var count = shape.Geometry.MorphCount;
+        if (defaults.Length>0 && defaults.Length != count) { throw Error("invalid glTF morph weights"); }
+        node.Weights.SetLength(count);
+        for (var i=0; i<defaults.Length; i+=1) { node.Weights[i] = defaults[i] as number; }
+        for (var i=0; i<shape.Parts.Length; i+=1) {
+            var part = shape.Parts[i];
+            var slot = part.MaterialIndex+1;
+            if (this.materials[slot] == null) {
+                this.materials[slot] = ImportMaterial(this.assets,this.assets.Materials[slot-1] as object);
+            }
+            var mesh = Mesh(shape.Geometry,this.materials[slot]);
+            mesh.Weights = node.Weights;
+            mesh.Name = shape.Name;
+            mesh.FirstIndex = part.FirstIndex;
+            mesh.IndexCount = part.IndexCount;
+            node.Add(mesh);
+        }
+    }
+
+    private def AddNode(parent: Group, index: number, depth: number): void {
+        if (depth > 256 || this.nodes[index] != null) { throw Error("cyclic, repeated or excessively deep glTF node"); }
+        var src = this.assets.Nodes[index] as object;
+        var node = Group();
+        this.nodes[index] = node;
+        node.Name = gltf.Text(src,"name");
+        var matrix = gltf.List(src,"matrix");
+        if (matrix.Length > 0) {
+            node.Matrix = math.Mat4.FromArray(matrix);
+        } else {
+            node.Position = gltf.Vector(src,"translation",node.Position);
+            node.Scale = gltf.Vector(src,"scale",node.Scale);
+            var q = gltf.List(src,"rotation");
+            if (q.Length > 0) {
+                if (q.Length != 4) { throw Error("invalid glTF rotation"); }
+                node.Quaternion = math.Quat.Create(q[0] as number,q[1] as number,q[2] as number,q[3] as number).Normalize();
+            }
+        }
+        parent.Add(node);
+        var mesh = gltf.Number(src,"mesh",-1);
+        if (mesh != -1) { this.Attach(node,mesh,src); }
+        var punctual: dynamic = json.GetOrDefault(gltf.Object(src,"extensions"),"KHR_lights_punctual");
+        if (!(punctual is null)) {
+            var light = ImportLight(this.assets.Root,punctual as object);
+            this.Model.Lights.Add(light);
+            node.Add(light);
+        }
+        var camera = gltf.Number(src,"camera",-1);
+        if (camera != -1) {
+            this.Model.CameraNodes.Add(node);
+            this.Model.CameraData.Add(gltf.List(this.assets.Root,"cameras")[camera]);
+        }
+        var children = gltf.List(src,"children");
+        for (var i=0; i<children.Length; i+=1) { this.AddNode(node,children[i] as number,depth+1); }
+    }
+}
+
+export class GltfAsset {
+    private var shared: gltf.Assets;
+
+    def GltfAsset(device: render.Device, document: render.GltfDocument, sceneIndex = -1) {
+        this.shared = gltf.Assets(device,document,sceneIndex);
+    }
+
+    def Instantiate() {
+        if (this.shared==null) { throw Error("cannot instantiate disposed glTF asset"); }
+        return Importer(this.shared).Model;
+    }
+
+    def Dispose() {
+        if (this.shared==null) { return; }
+        this.shared.Release();
+        this.shared = null;
+    }
+}
+
+export def ImportGltf(device: render.Device, document: render.GltfDocument, sceneIndex = -1): GltfModel {
+    var asset = GltfAsset(device,document,sceneIndex);
+    try { return asset.Instantiate(); }
+    finally { asset.Dispose(); }
+}
+
+export def LoadGltf(device: render.Device, path: string, sceneIndex = -1) {
+    return ImportGltf(device,render.GltfDocument.Load(path),sceneIndex);
+}
+
+class DrawItem {
+    var Caster: bool;
+    var Bounds: spatial.Bounds;
+    var Item: Mesh;
+    var World: math.Mat4;
+    var Receive: bool;
+    var Z: number;
+    def DrawItem(item: Mesh, world: math.Mat4, receive: bool, caster: bool) {
+        this.Caster = caster && item.Surface.AlphaMode!="BLEND";
+        if (item.FrustumCulled) { this.Bounds = item.BoundsAt(world); }
+        this.Item = item; this.World = world; this.Receive = receive;
+    }
+}
+
+var renderSerial = 0;
+
+export class Renderer {
+    private var queue: Array<DrawItem> = [];
+    var WorldUpdates: number;
+    var Culled: number;
+    var ShadowCulled: number;
+    private var view: math.Mat4;
+    private var flags: render.Uniform;
+    private var basic: lighting.SurfacePass;
+    private var deform: render.Uniform;
+    private var bones: render.Uniform;
+    private var deltas: render.Uniform;
+    private var weights: render.Uniform;
+    private var values: Array<number> = [];
+    private var shadows: shadow.System;
+    var ShadowDrawCalls: number;
+    private var device: render.Device;
+    private var homogeneous: bool;
+    private var normal: render.Uniform;
+    private var color: render.Uniform;
+    private var surface: render.Uniform;
+    var LightCount: number;
+    var ShadowPasses: number;
+    var DroppedShadows: number;
+    private var eye: render.Uniform;
+    private var sampler: render.Uniform;
+    private var white: render.Texture;
+    private var matrix: ByteBuffer;
+    private var settings: render.Uniform;
+    private var effects: lighting.Lighting;
+    var DrawCalls: number;
+
+    def Renderer(device: render.Device, shaders = "src/shaders") {
+        lighting.RequireBackend(device.GetBackend());
+        this.device = device;
+        this.settings = render.Uniform.Create(device,"u_rkScene","Vec4");
+        this.deform = render.Uniform.Create(device,"u_rkDeform","Vec4");
+        this.bones = render.Uniform.Create(device,"s_rkBones","Sampler");
+        this.deltas = render.Uniform.Create(device,"s_rkDeltas","Sampler");
+        this.weights = render.Uniform.Create(device,"u_rkWeights","Vec4",8);
+        this.values.SetLength(32);
+        this.homogeneous = device.GetCapabilities().HomogeneousDepth;
+        this.basic = lighting.Surface(device,shaders,"Basic");
+        this.effects = lighting.Lighting(device,shaders);
+        this.shadows = shadow.System(device,shaders);
+        this.flags = render.Uniform.Create(device,"u_rkFlags","Vec4");
+        this.normal = render.Uniform.Create(device, "u_rkNormal", "Mat4");
+        this.color = render.Uniform.Create(device, "u_rkColor", "Vec4");
+        this.surface = render.Uniform.Create(device, "u_rkSurface", "Vec4");
+        this.eye = render.Uniform.Create(device, "u_rkEye", "Vec4");
+        this.sampler = render.Uniform.Create(device, "s_rkMap", "Sampler");
+        var pixel = render.Image.Create(1,1);
+        pixel.Clear(255,255,255,255);
+        this.white = render.Texture.CreateFromImage(device,pixel);
+        this.matrix = ByteBuffer(64);
+    }
+
+    def InvalidateEnvironment() { this.effects.InvalidateEnvironment(); }
+
+    private def BindDeformation(mesh: Mesh, world: math.Mat4) {
+        var g = mesh.Geometry;
+        var joints = 0;
+        var d = this.device;
+        if (mesh.Skin != null) {
+            joints = mesh.Skin.Joints.Length;
+            if (g.RequiredJoints == 0 || g.RequiredJoints>joints) { throw Error("invalid skin for geometry"); }
+            d.SetTexture(8,this.bones,mesh.Skin.Update(d,world,renderSerial));
+        } else if (g.RequiredJoints>0) { d.SetTexture(8,this.bones,this.white); }
+        if (g.MorphCount>0) {
+            if (mesh.Weights.Length != g.MorphCount) { throw Error("morph weight count mismatch"); }
+            for (var i=0; i<g.MorphCount; i+=1) { this.values[i] = mesh.Weights[i]; }
+            d.SetTexture(7,this.deltas,g.Targets(d));
+            d.SetUniform(this.weights,this.values);
+        } else { d.SetTexture(7,this.deltas,this.white); }
+        d.SetUniform(this.deform,[g.MorphCount,g.Vertices.Length/g.Format.Stride,joints,0]);
+    }
+
+    private def DrawMesh(mesh: Mesh, world: math.Mat4, depth: bool, receive: bool) {
+        var d = this.device;
+        var mat = mesh.Surface;
+        var blend = mat.AlphaMode == "BLEND";
+        var cutoff = -1;
+        if (blend) { cutoff = -2; }
+        else if (mat.AlphaMode == "MASK") { cutoff = mat.AlphaCutoff; }
+        else if (mat.AlphaMode != "OPAQUE") { throw Error("unknown alpha mode"); }
+        var winding = mesh.Winding(world);
+        var instanced = mesh is InstancedMesh;
+        if (winding == 0) { return; }
+        if (mat.DoubleSided) { winding *= 2; }
+        var receiver = 0;
+        if (receive) { receiver = 1; }
+        var map = mat.Map;
+        if (map == null) { map = this.white; }
+        var c = mat.Color;
+        var skin = mesh.Geometry.RequiredJoints>0;
+        mesh.Geometry.Bind(d,mesh.FirstIndex,mesh.IndexCount);
+        this.BindDeformation(mesh,world);
+        world.WriteToBuffer(this.matrix);
+        d.SetTransform(this.matrix);
+        d.SetUniform(this.flags,[cutoff,winding,receiver,mat.UV1Mask]);
+        d.SetUniform(this.color,[c.X,c.Y,c.Z,mat.Opacity]);
+        d.SetTexture(0,this.sampler,map);
+        if (depth) {
+            this.shadows.Pass.Bind(skin,false,instanced);
+            if (instanced) { (mesh as InstancedMesh).Submit(d); }
+            else { d.Draw(); }
+            this.ShadowDrawCalls += 1;
+            return;
+        }
+        mesh.NormalMatrix().WriteToBuffer(this.matrix);
+        d.SetUniform(this.normal,this.matrix);
+        if (mat is StandardMaterial && !mat.Unlit) {
+            var pbr = mat as StandardMaterial;
+            var strength = pbr.NormalScale;
+            if (pbr.NormalMap == null) { strength = 0; }
+            d.SetUniform(this.surface,[pbr.Metalness,pbr.Emission,pbr.Roughness,strength]);
+            this.effects.BindStandard(this.white,pbr.OrmMap,pbr.NormalMap,pbr.OcclusionMap,
+                pbr.EmissiveMap,pbr.Emissive,pbr.OcclusionStrength,blend,skin,instanced);
+        } else {
+            var unlit = 0;
+            if (mat.Unlit) { unlit = 1; }
+            d.SetUniform(this.surface,[mat.Gloss,mat.Emission,unlit,0]);
+            if (mat is ShaderMaterial) { (mat as ShaderMaterial).Bind(skin,instanced); }
+            else { this.basic.Bind(skin,blend,instanced); }
+        }
+        if (instanced) { (mesh as InstancedMesh).Submit(d); }
+        else { d.Draw(); }
+        this.DrawCalls += 1;
+    }
+
+    private def Submit(items: Array<DrawItem>, frustum: spatial.Frustum, depth: bool) {
+        for (var i=0; i<items.Length; i+=1) {
+            var draw = items[i];
+            if (depth && !draw.Caster) { continue; }
+            if (draw.Bounds!=null && !frustum.Intersects(draw.Bounds)) {
+                if (depth) { this.ShadowCulled += 1; }
+                else { this.Culled += 1; }
+                continue;
+            }
+            if (!depth && draw.Item.Surface.AlphaMode=="BLEND") {
+                draw.Z = this.view.Mul(draw.World).Get(2,3);
+                var j = this.queue.Length;
+                while (j>0 && this.queue[j-1].Z>draw.Z) { j -= 1; }
+                this.queue.Insert(j,draw);
+            } else { this.DrawMesh(draw.Item,draw.World,depth,draw.Receive); }
+        }
+    }
+
+    // Resolve the tree once. All views share transforms, poses and LOD decisions,
+    // but test the world bounds against their own six clipping planes.
+    private def Collect(node: Group, parent: math.Mat4, camera: cam.Camera, aspect: number,
+                        items: Array<DrawItem>, cast: bool, receive: bool): void {
+        if (!node.Visible || node.Scale.X==0 || node.Scale.Y==0 || node.Scale.Z==0) { return; }
+        var version = node.WorldVersion;
+        var world = node.UpdateWorld(parent);
+        if (node.WorldVersion!=version) { this.WorldUpdates += 1; }
+        cast = cast && node.CastShadow;
+        receive = receive && node.ReceiveShadow;
+        if (node is Mesh) { items.Add(DrawItem(node as Mesh,world,receive,cast)); }
+        if (node is LOD) {
+            var distance = world.TransformPoint(math.Vec3.Zero()).Sub(camera.Position).Length();
+            this.Collect((node as LOD).Select(distance),world,camera,aspect,items,cast,receive);
+            return;
+        }
+        if (node is Light) {
+            var light = node as Light;
+            light.Validate();
+            if (light.Intensity>0) {
+                var kind = 0;
+                if (light is PointLight) { kind = 1; }
+                if (light is SpotLight) { kind = 2; }
+                var axis = world.TransformDirection(light.Direction);
+                if (kind==1) { axis = math.Vec3.UnitZ(); }
+                if (axis.Length()<0.000001) { throw Error("degenerate light direction"); }
+                this.shadows.Add(kind,world.TransformPoint(math.Vec3.Zero()),axis.Normalize(),
+                                 light.Color,light.Intensity,light.Range,light.InnerAngle,light.OuterAngle,
+                                 light.Shadow,camera,aspect);
+            }
+        }
+        for (var i=0; i<node.ChildCount(); i+=1) { this.Collect(node.Child(i),world,camera,aspect,items,cast,receive); }
+    }
+
+    // Caller owns the frame, so multiple views and UI passes can be composed.
+    def Render(scene: Scene, camera: cam.Camera, target: render.RenderTarget = null) {
+        var d = this.device;
+        var size = d.GetSize();
+        var w = size.Width;
+        var h = size.Height;
+        if (target != null) { w = target.Width; h = target.Height; }
+        var aspect = w/h;
+        var destination = target;
+        var linear = 0;
+        var hasEnvironment = 0;
+        if (scene.Environment != null) { hasEnvironment = 1; }
+        if (scene.Hdr || scene.Environment != null || scene.Bloom > 0 || scene.Exposure != 1) {
+            linear = 1;
+            destination = this.effects.Prepare(w,h,scene.Bloom);
+        }
+        this.effects.PrepareEnvironment(scene.Environment);
+        var projection = camera.Projection(aspect,this.homogeneous);
+        var eye = camera.Position;
+        var perspective = 1;
+        if (camera.OrthoHeight > 0) {
+            eye = eye.Sub(camera.Target).Normalize();
+            perspective = 0;
+        }
+        renderSerial += 1;
+        this.ShadowDrawCalls = 0;
+        this.DrawCalls = 0;
+        this.view = camera.View();
+        this.shadows.Reset(scene.ShadowBudget);
+        this.Culled = 0;
+        this.ShadowCulled = 0;
+        this.WorldUpdates = 0;
+        var items: Array<DrawItem> = [];
+        this.Collect(scene,null,camera,aspect,items,true,true);
+        this.LightCount = this.shadows.Count;
+        this.ShadowPasses = this.shadows.Prepare();
+        this.DroppedShadows = this.shadows.Dropped;
+        for (var i=0; i<this.ShadowPasses; i+=1) {
+            this.shadows.Begin(i);
+            try { this.Submit(items,this.shadows.Frustum(i),true); }
+            finally { d.EndPass(); }
+        }
+        d.BeginPass(destination, {Color: scene.Background, Depth: 1});
+        try {
+            this.shadows.Bind(camera,scene.ShadowDebug);
+            d.SetViewTransform(this.view,projection);
+            d.SetUniform(this.settings,[linear,scene.EnvironmentIntensity,scene.EnvironmentRotation/math.Tau,hasEnvironment]);
+            d.SetUniform(this.eye, [eye.X,eye.Y,eye.Z,perspective]);
+            this.Submit(items,spatial.Frustum(projection.Mul(this.view),this.homogeneous),false);
+            for (var i=0; i<this.queue.Length; i+=1) {
+                var draw = this.queue[i];
+                this.DrawMesh(draw.Item,draw.World,false,draw.Receive);
+            }
+        } finally {
+            this.queue.SetLength(0);
+            d.EndPass();
+        }
+        if (linear == 1) {
+            this.effects.Resolve(target,scene.Exposure,scene.Bloom,scene.BloomThreshold);
+        }
+    }
+}
+
+export class Application {
+    var Window: window.Window;
+    var Device: render.Device;
+    var Graphics: Renderer;
+    var DeltaTime: number;
+    private var clock: time.Clock;
+    private var pressed: Array<string> = [];
+
+    def WasPressed(key: string) { return this.pressed.Contains(key); }
+
+    def Application(width = 1100, height = 720, title = "RenderKit", backend = "d3d11", shaders = "src/shaders") {
+        lighting.RequireBackend(backend);
+        this.Window = window.Create({Width: width, Height: height, Title: title, Resizable: true, HighDpi: true});
+        try {
+            this.Device = render.Device.Create(this.Window, {Backend: backend, VSync: true});
+            this.Graphics = Renderer(this.Device, shaders);
+            this.clock = time.CreateClock();
+        } catch (err) {
+            this.Close();
+            throw err;
+        }
+    }
+
+    def Poll(controls: cam.Orbit = null): bool {
+        if (!this.Window.IsOpen()) { return false; }
+        this.pressed.SetLength(0);
+        var e = this.Window.PollEvent();
+        while (e != null) {
+            if (e.Type == window.WindowEvent.Kind.Quit) { return false; }
+            if (e.Type == window.WindowEvent.Kind.KeyDown) {
+                var key = e as window.KeyEvent;
+                if (key.Key == "Escape") { return false; }
+                if (!key.Repeat) { this.pressed.Add(key.Key); }
+            }
+            if (controls != null) { controls.Handle(e, this.Window.GetMetrics().WindowHeight); }
+            e = this.Window.PollEvent();
+        }
+        this.DeltaTime = math.Min(this.clock.Tick(),0.1);
+        return true;
+    }
+
+    def Render(scene: Scene, camera: cam.Camera) {
+        var metrics = this.Window.GetMetrics();
+        if (metrics.Minimized || metrics.PixelWidth <= 0 || metrics.PixelHeight <= 0) {
+            time.Sleep(0.03);
+            return;
+        }
+        var size = this.Device.GetSize();
+        if (size.Width != metrics.PixelWidth || size.Height != metrics.PixelHeight) {
+            this.Device.Resize(metrics.PixelWidth,metrics.PixelHeight);
+        }
+        this.Device.BeginFrame();
+        try { this.Graphics.Render(scene,camera); }
+        finally { this.Device.EndFrame(); }
+    }
+
+    def Close() {
+        if (this.Device != null) { this.Device.Close(); }
+        if (this.Window != null && this.Window.IsOpen()) { this.Window.Close(); }
+    }
+}

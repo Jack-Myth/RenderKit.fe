@@ -1,0 +1,203 @@
+import json;
+import render;
+import math;
+import geo from "./Geometry";
+import cam from "./Camera";
+
+export def Number(o: object, key: string, fallback = 0) {
+    return json.GetOrDefault(o,key,fallback) as number;
+}
+export def Text(o: object, key: string, fallback = "") {
+    return json.GetOrDefault(o,key,fallback) as string;
+}
+export def List(o: object, key: string): Array {
+    return json.GetOrDefault(o,key,[]) as Array;
+}
+export def Object(o: object, key: string): object {
+    return json.GetOrDefault(o,key,object()) as object;
+}
+export def Vector(o: object, key: string, fallback: math.Vec3) {
+    var v = List(o,key);
+    if (v.Length == 0) { return fallback; }
+    if (v.Length != 3) { throw Error("expected glTF VEC3 "+key); }
+    return math.Vec3.Create(v[0] as number,v[1] as number,v[2] as number);
+}
+
+def Supported(name: string) {
+    return name == "KHR_lights_punctual" || name == "KHR_materials_unlit" || name == "KHR_materials_emissive_strength";
+}
+
+def Wrap(code: number) {
+    if (code == 33071) { return "clamp"; }
+    if (code == 33648) { return "mirror"; }
+    if (code == 10497) { return "repeat"; }
+    throw Error("invalid glTF sampler wrap");
+}
+
+def Filter(code: number) {
+    if (code == 9728 || code == 9984 || code == 9986) { return "point"; }
+    if (code == 9729 || code == 9985 || code == 9987) { return "linear"; }
+    throw Error("invalid glTF sampler filter");
+}
+
+export class Shape {
+    var Name: string;
+    var Geometry: geo.Geometry;
+    var Parts: Array<render.SubMesh> = [];
+
+    def Shape(data: render.Mesh, label: string) {
+        this.Name = label;
+        this.Geometry = geo.FromMesh(data);
+        this.Parts = data.GetSubMeshes();
+    }
+}
+
+// A template and all live instances share geometry, textures and decoded key data.
+export class Assets {
+    var Root: object;
+    private var decoded: Array = [];
+    var LooseMeshes: number;
+    var Nodes: Array = [];
+    var Roots: Array = [];
+    var Name: string;
+    var Materials: Array = [];
+    var Warnings: Array<string> = [];
+    private var device: render.Device;
+    private var document: render.GltfDocument;
+    private var textures: Array<render.Texture> = [];
+    private var shapes: Array<Shape> = [];
+
+    def Assets(d: render.Device, doc: render.GltfDocument, index: number) {
+        this.device = d;
+        this.document = doc;
+        this.Root = doc.GetRoot() as object;
+        var root = this.Root;
+        var meshes = List(root,"meshes");
+        this.decoded.SetLength(List(root,"accessors").Length);
+        this.Nodes = List(root,"nodes");
+        this.Materials = List(root,"materials");
+        this.shapes.SetLength(meshes.Length);
+        this.textures.SetLength(List(root,"textures").Length);
+        var used = List(root,"extensionsUsed");
+        for (var i=0; i<used.Length; i+=1) {
+            var ext = used[i] as string;
+            if (!Supported(ext)) { this.Warn("Ignoring optional glTF extension: "+ext); }
+        }
+        var required = List(root,"extensionsRequired");
+        for (var i=0; i<required.Length; i+=1) {
+            var name = required[i] as string;
+            if (!Supported(name)) {
+                throw Error("unsupported required glTF extension: "+name);
+            }
+        }
+        var scenes = List(root,"scenes");
+        this.Roots = [];
+        if (scenes.Length > 0) {
+            if (index == -1) { index = Number(root,"scene"); }
+            if (index < 0 || index >= scenes.Length || index != math.Floor(index)) { throw Error("invalid glTF scene index"); }
+            var scene = scenes[index] as object;
+            this.Name = Text(scene,"name");
+            this.Roots = List(scene,"nodes");
+        } else {
+            if (index != -1) { throw Error("no glTF scenes declared"); }
+            if (this.Nodes.Length == 0) { this.LooseMeshes = meshes.Length; }
+            var parented: Array<bool> = [];
+            parented.SetLength(this.Nodes.Length);
+            for (var j=0; j<this.Nodes.Length; j+=1) {
+                var children = List(this.Nodes[j] as object,"children");
+                for (var k=0; k<children.Length; k+=1) { parented[children[k] as number] = true; }
+            }
+            for (var j=0; j<parented.Length; j+=1) {
+                if (!parented[j]) { this.Roots.Add(j); }
+            }
+            if (this.Nodes.Length > 0 && this.Roots.Length == 0) { throw Error("cyclic glTF nodes"); }
+        }
+    }
+
+    private var owners = 1;
+
+    def Retain() {
+        if (this.owners==0) { throw Error("disposed glTF assets"); }
+        this.owners += 1;
+    }
+
+    def Release() {
+        if (this.owners==0) { throw Error("unbalanced glTF release"); }
+        this.owners -= 1;
+        if (this.owners!=0) { return; }
+        for (var i=0; i<this.shapes.Length; i+=1) {
+            if (this.shapes[i]!=null) { this.shapes[i].Geometry.Dispose(); }
+        }
+        for (var i=0; i<this.textures.Length; i+=1) {
+            if (this.textures[i]!=null) { this.textures[i].Dispose(); }
+        }
+    }
+
+    def Warn(message: string) {
+        if (!this.Warnings.Contains(message)) { this.Warnings.Add(message); }
+    }
+
+    def KeyData(index: number, kind: string, output = false): Array<number> {
+        var a = List(this.Root,"accessors")[index] as object;
+        var code = Number(a,"componentType");
+        var normalized = json.GetOrDefault(a,"normalized",false) as bool;
+        var valid = code == 5126 && !normalized;
+        if (output && (kind == "VEC4" || kind == "SCALAR") && normalized && code >= 5120 && code <= 5123) { valid = true; }
+        if (!valid || Text(a,"type") != kind) { throw Error("invalid glTF animation accessor: expected "+kind); }
+        if (this.decoded[index] is null) { this.decoded[index] = this.document.GetAccessor(index); }
+        return this.decoded[index] as Array<number>;
+    }
+
+    def GetShape(index: number) {
+        if (this.shapes[index] == null) {
+            var entry = List(this.Root,"meshes")[index] as object;
+            this.shapes[index] = Shape(this.document.GetMesh(index),Text(entry,"name"));
+        }
+        return this.shapes[index];
+    }
+
+    def TexCoord(owner: object, key: string) {
+        var uv = Number(Object(owner,key),"texCoord");
+        if (uv != 0 && uv != 1) { throw Error("unsupported glTF UV set for "+key); }
+        return uv;
+    }
+
+    def Texture(owner: object, key: string): render.Texture {
+        var info = Object(owner,key);
+        var i = Number(info,"index",-1);
+        if (i == -1) { return null; }
+        if (!(json.GetOrDefault(info,"extensions") is null)) { this.Warn("Texture extensions are ignored."); }
+        if (this.textures[i] == null) {
+            var ref = List(this.Root,"textures")[i] as object;
+            var source = ref.source as number;
+            var sampler = object();
+            var s = Number(ref,"sampler",-1);
+            if (s != -1) { sampler = List(this.Root,"samplers")[s] as object; }
+            var min = Number(sampler,"minFilter",9729);
+            var config = {WrapU:Wrap(Number(sampler,"wrapS",10497)),WrapV:Wrap(Number(sampler,"wrapT",10497)),
+                          MinFilter:Filter(min),MagFilter:Filter(Number(sampler,"magFilter",9729)),Mipmaps:min>=9984};
+            var image = render.Image.Decode(this.document.GetImageBytes(source));
+            this.textures[i] = render.Texture.CreateFromImage(this.device,image,config);
+        }
+        return this.textures[i];
+    }
+}
+
+export def Camera(data: object, world: math.Mat4) {
+    var c = cam.Camera();
+    c.Position = world.TransformPoint(math.Vec3.Zero());
+    c.Up = world.TransformDirection(math.Vec3.UnitY()).Normalize();
+    c.Target = c.Position.Sub(world.TransformDirection(math.Vec3.UnitZ()).Normalize());
+    var kind = data.type as string;
+    var params = data[kind] as object;
+    c.Near = params.znear as number;
+    c.Far = Number(params,"zfar",1000000);
+    if (kind == "orthographic") {
+        c.OrthoHeight = 2*(params.ymag as number);
+        c.Aspect = (params.xmag as number)/(params.ymag as number);
+    } else if (kind == "perspective") {
+        c.Fov = math.Degrees(params.yfov as number);
+        c.Aspect = Number(params,"aspectRatio");
+    } else { throw Error("unknown glTF camera type"); }
+    return c;
+}

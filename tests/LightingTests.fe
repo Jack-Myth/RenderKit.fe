@@ -1,0 +1,140 @@
+import rk from "../src/RenderKit";
+import render;
+import os;
+import stdio;
+import math;
+import text;
+
+def Check(ok: bool, msg: string) {
+    if (!ok) { throw Error(msg); }
+}
+
+def Draw(app: rk.Application, scene: rk.Scene, target: render.RenderTarget) {
+    var camera = rk.OrthographicCamera(2);
+    app.Device.BeginFrame();
+    try { app.Graphics.Render(scene,camera,target); }
+    finally { app.Device.EndFrame(); }
+}
+
+def Capture(app: rk.Application, scene: rk.Scene, target: render.RenderTarget) {
+    Draw(app,scene,target);
+    return target.ReadImage();
+}
+
+def CheckBloom(app: rk.Application, scene: rk.Scene, target: render.RenderTarget) {
+    var lamp = rk.Material(1,1,1);
+    lamp.Unlit = true;
+    lamp.Emission = 10;
+    var dot = rk.Mesh(rk.PlaneGeometry(0.24,0.24),lamp);
+    scene.Add(dot);
+    var off = Capture(app,scene,target);
+    scene.Bloom = 0.8;
+    var on = Capture(app,scene,target);
+    Check(off.GetPixel(64,64)[0] > 245 && off.GetPixel(76,64)[0] == 0,"emitter footprint");
+    Check(on.GetPixel(76,64)[0] > 20, "bloom spreads to neighboring pixels");
+    Check(on.GetPixel(1,64)[0] < 4, "no bloom at distant border");
+    scene.BloomThreshold = 20;
+    var high = Capture(app,scene,target);
+    Check(high.GetPixel(76,64)[0] == 0,"threshold rejects dimmer source");
+    scene.BloomThreshold = 1;
+    var odd = render.RenderTarget.Create(app.Device,83,47);
+    Check(Capture(app,scene,odd).GetPixel(41,23)[0] > 240,"resized HDR targets");
+    odd.Dispose();
+    scene.Bloom = 0;
+    scene.Exposure = 0.01;
+    Check(Capture(app,scene,target).GetPixel(64,64)[0] < 145,"exposure before tone map");
+    scene.Exposure = 1;
+    scene.Remove(dot);
+}
+
+def CheckNormalMap(app: rk.Application, scene: rk.Scene, target: render.RenderTarget) {
+    var sun = rk.DirectionalLight();
+    scene.Add(sun);
+    sun.Intensity = 3;
+    scene.EnvironmentIntensity = 0;
+    sun.Direction = math.Vec3.UnitX().Scale(-1);
+    var mat = rk.StandardMaterial();
+    var plane = rk.Mesh(rk.PlaneGeometry(),mat);
+    scene.Add(plane);
+    var flat = Capture(app,scene,target).GetPixel(64,64)[0];
+    var tex = render.Image.Create(1,1);
+    tex.Clear(218,128,218);
+    mat.NormalMap = render.Texture.CreateFromImage(app.Device,tex);
+    var bumped = Capture(app,scene,target).GetPixel(64,64)[0];
+    Check(flat < 2 && bumped > 160,"+U normal points towards +X light");
+    mat.NormalMap.Dispose();
+    scene.Remove(plane);
+    scene.Remove(sun);
+    scene.EnvironmentIntensity = 1;
+}
+
+def CheckLighting(app: rk.Application, scene: rk.Scene, target: render.RenderTarget) {
+    scene.Environment = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
+    var m = rk.StandardMaterial(1,0.8,0.3,1,0.09);
+    var ball = rk.Mesh(rk.SphereGeometry(0.85,64,40),m);
+    scene.Add(ball);
+    var gloss = Capture(app,scene,target);
+    m.Roughness = 0.84;
+    var matte = Capture(app,scene,target);
+    m.Metalness = 0;
+    var dielectric = Capture(app,scene,target);
+    scene.EnvironmentRotation = 1.2;
+    var rotated = Capture(app,scene,target);
+    var dr = 0;
+    var dm = 0;
+    var dt = 0;
+    for (var x=20; x<=108; x+=2) {
+        dr += math.Abs(gloss.GetPixel(x,64)[0]-matte.GetPixel(x,64)[0]);
+        dm += math.Abs(dielectric.GetPixel(x,64)[1]-matte.GetPixel(x,64)[1]);
+        dt += math.Abs(dielectric.GetPixel(x,64)[2]-rotated.GetPixel(x,64)[2]);
+    }
+    Check(dr > 100 && dm > 100 && dt > 100,"roughness / metalness / panorama rotation");
+    scene.EnvironmentIntensity = 0;
+    Check(Capture(app,scene,target).GetPixel(64,64)[0] == 0,"environment off with zero direct light");
+    scene.EnvironmentIntensity = 1;
+    var orm = render.Image.Create(1,1);
+    orm.Clear(0,255,255);
+    m.OrmMap = render.Texture.CreateFromImage(app.Device,orm);
+    Check(Capture(app,scene,target).GetPixel(64,64)[0] == 0,"ambient occlusion");
+    scene.Environment.Dispose();
+    scene.Environment = null;
+    scene.Remove(ball);
+
+    // Linear radiance 8,0,0 must survive decoding and the HDR render pass.
+    var bytes = text.Encode("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n****",text.UTF8);
+    bytes.Set(bytes.Length-4,128);
+    bytes.Set(bytes.Length-3,0);
+    bytes.Set(bytes.Length-2,0);
+    bytes.Set(bytes.Length-1,132);
+    scene.Environment = render.Texture.DecodeHdr(app.Device,bytes);
+    scene.Exposure = 0.125;
+    var plane = rk.Mesh(rk.PlaneGeometry(),rk.StandardMaterial(1,1,1,1,0.055));
+    scene.Add(plane);
+    var p = Capture(app,scene,target).GetPixel(64,64);
+    Check(p[0] > 220 && p[1] == 0 && p[2] == 0,"unclipped RGBE reflection");
+    scene.Environment.Dispose();
+}
+
+def main() {
+    var backend = "d3d11";
+    if (os.Args().Length > 0) { backend = os.Args()[0]; }
+    var app = rk.Application(256,160,"RenderKit HDR tests",backend);
+    try {
+        var target = render.RenderTarget.Create(app.Device,128,128);
+        var scene = rk.Scene();
+        scene.Background = [0,0,0,1];
+        scene.Hdr = true;
+        if (backend == "d3d11" || backend == "d3d12") {
+            CheckBloom(app,scene,target);
+            CheckNormalMap(app,scene,target);
+            CheckLighting(app,scene,target);
+        } else {
+            scene.Environment = render.Texture.LoadHdr(app.Device,"examples/Studio.hdr");
+            scene.Bloom = 0.8;
+            scene.Add(rk.Mesh(rk.BoxGeometry(),rk.StandardMaterial()));
+            Draw(app,scene,target);
+        }
+        target.Dispose();
+    } finally { app.Close(); }
+    stdio.Console.PrintLine("HDR tests passed ("+backend+")");
+}

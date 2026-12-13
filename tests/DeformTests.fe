@@ -1,0 +1,118 @@
+import rk from "../src/RenderKit";
+import math;
+import render;
+import stdio;
+import os;
+import json;
+
+def Check(ok: bool, message: string) {
+    if (!ok) { throw Error(message); }
+}
+
+def CheckInvalid(d: render.Device, doc: render.GltfDocument) {
+    var root = doc.GetRoot() as object;
+    var skin = (root.skins as Array)[0] as object;
+    skin.joints = [1];
+    var rejected = false;
+    try { rk.ImportGltf(d,render.GltfDocument.Parse(json.Stringify(root))); }
+    catch (err) { rejected = err.message.Contains("joint indices"); }
+    Check(rejected,"joint outside skin");
+    var mesh = (root.meshes as Array)[0] as object;
+    var prim = (mesh.primitives as Array)[0] as object;
+    var attrs = prim.attributes as object;
+    attrs.JOINTS_1 = attrs.JOINTS_0;
+    rejected = false;
+    try { render.GltfDocument.Parse(json.Stringify(root)).GetMesh(0); }
+    catch (err) { rejected = err.message.Contains("influences"); }
+    Check(rejected,"unsupported influence count");
+}
+
+def CheckClips(model: rk.GltfModel) {
+    var n = model.Child(0);
+    var blink = rk.AnimationClip("Fins");
+    blink.Add(n,"weights",[0,2],[0,0,1,0.5]);
+    var lift = rk.AnimationClip("Lift");
+    lift.Add(n,"translation",[0,1],[0,0,0,0,1,0]);
+    var combined = rk.CombineClips("Both",[blink,lift]);
+    combined.Sample(1);
+    Check(combined.Duration == 2 && n.Position.Y == 1 && n.Weights[1] == 0.25,"combined clip");
+    combined.Reset();
+    var rejected = false;
+    try { combined.Include(blink); } catch (err) { rejected = err.message.Contains("overlapping"); }
+    Check(rejected,"conflicting clips");
+}
+
+def main() {
+    var backend = "d3d11";
+    if (os.Args().Length>0) { backend = os.Args()[0]; }
+    var app = rk.Application(300,240,"RenderKit deformation",backend);
+    try {
+        var doc = render.GltfDocument.Load("tests/Rig.gltf");
+        CheckInvalid(app.Device,doc);
+        var cpu = doc.GetMesh(0);
+        Check(cpu.RequiredJoints == 2 && cpu.MorphCount == 2,"skin and morph streams");
+        Check(cpu.HasAttribute("TexCoord1") && cpu.HasAttribute("Tangent"),"extended vertex layout");
+        var model = rk.ImportGltf(app.Device,doc);
+        CheckClips(model);
+        var panel = model.Child(0);
+        var part = panel.Child(0) as rk.Mesh;
+        var other = model.Child(2).Child(0) as rk.Mesh;
+        Check(part.Skin.Joints[1].Name == "Tip" && part.Geometry == other.Geometry && other.Skin == null,"instance binding");
+        Check(part.Weights[0] == 0 && other.Weights[0] == 0.5,"node and mesh weights");
+        Check(model.Warnings.Length == 0,"fully supported model");
+        var scene = rk.Scene();
+        var sun = rk.DirectionalLight();
+        scene.Add(sun);
+        scene.Add(model);
+        var camera = rk.OrthographicCamera(4);
+        var wall = rk.Mesh(rk.PlaneGeometry(4,4),rk.StandardMaterial());
+        wall.CastShadow = false;
+        scene.Add(wall);
+        sun.Shadow = rk.Shadow();
+        sun.Shadow.Size = 6;
+        sun.Shadow.Depth = 10;
+        sun.Shadow.Radius = 0;
+        sun.Shadow.Resolution = 256;
+        scene.EnvironmentIntensity = 0;
+        sun.Intensity = 3;
+        sun.Direction = math.Vec3.Create(0.75,0,-1);
+        var target = render.RenderTarget.Create(app.Device,256,256);
+        model.Mixer.Play(model.Animations[0],false);
+        for (var i=0; i<4; i+=1) {
+            if (i<3) { model.Mixer.Seek(i); }
+            else { model.Mixer.Stop(); }
+            app.Device.BeginFrame();
+            try { app.Graphics.Render(scene,camera,target); }
+            finally { app.Device.EndFrame(); }
+            Check(app.Graphics.ShadowDrawCalls == 2,"deformed shadow pass");
+            Check(other.Weights[0] == 0.5,"independent instance morph state");
+            var x = 64;
+            var y = 128;
+            if (i==1 || i==2) { x = 128; }
+            if (i==2) { y = 64; }
+            if (backend != "noop") {
+                var image = target.ReadImage();
+                var color = image.GetPixel(x,y);
+                Check(color[1]>240 && color[0]<10,"skin + UV1 + morph position");
+                Check(image.GetPixel(x+48,y)[0]<20,"moving shadow");
+                Check(image.GetPixel(192,96)[1]>240,"unskinned instance");
+                if (i==2) { Check(image.GetPixel(176,128)[0]>150,"previous shadow cleared"); }
+            }
+        }
+        Check(part.Weights[0] == 0 && part.Weights[1] == 0,"reset weights");
+        // Default fragment programs use the same vertex stage as the shadow pass.
+        part.Surface = rk.FragmentMaterial(app.Device,
+            "float4 main(float4 p:SV_POSITION):SV_TARGET {return float4(0,0,1,1);}");
+        model.Mixer.Play(model.Animations[0]);
+        model.Mixer.Seek(2);
+        app.Device.BeginFrame();
+        try { app.Graphics.Render(scene,camera,target); }
+        finally { app.Device.EndFrame(); }
+        if (backend != "noop") {
+            var blue = target.ReadImage().GetPixel(128,64);
+            Check(blue[2]>245 && blue[0]<10,"fragment material deformation");
+        }
+        target.Dispose();
+    } finally { app.Close(); }
+    stdio.Console.PrintLine("Deformation tests passed ("+backend+")");
+}

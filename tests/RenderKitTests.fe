@@ -1,0 +1,137 @@
+import geo from "../src/core/Geometry";
+import rk from "../src/RenderKit";
+import math;
+import os;
+import render;
+import stdio;
+
+def Check(ok: bool, label: string) {
+    if (!ok) { throw Error(label); }
+}
+
+def Near(a: number, b: number) { return math.Abs(a-b) < 0.0001; }
+
+var stride = geo.Layout().Stride;
+
+def Vertex(view: stdio.IO.ByteBufferView, index: number, offset: number) {
+    var p = index*stride+offset;
+    return math.Vec3.Create(view.GetFloat32(p),view.GetFloat32(p+4),view.GetFloat32(p+8));
+}
+
+def Geometry(vertices: ByteBuffer, indices: ByteBuffer, triangles: number) {
+    Check(indices.Length == triangles*6, "triangle count");
+    var v = stdio.IO.ByteBufferView.New(vertices);
+    var i = stdio.IO.ByteBufferView.New(indices);
+    for (var j = 0; j < indices.Length; j += 6) {
+        var k = i.GetUInt16(j);
+        var a = Vertex(v,k,0);
+        var b = Vertex(v,i.GetUInt16(j+2),0);
+        var c = Vertex(v,i.GetUInt16(j+4),0);
+        var n = Vertex(v,k,12);
+        Check(Near(n.Length(),1) && b.Sub(a).Cross(c.Sub(a)).Dot(n) > 0, "winding / normal");
+    }
+}
+
+def CheckScene() {
+    var box = rk.BoxGeometry();
+    var ball = rk.SphereGeometry(1,8,4);
+    var plane = rk.PlaneGeometry();
+    var ring = rk.TorusGeometry(1,0.2,8,5);
+    var cylinder = rk.CylinderGeometry(1,2,8);
+    Geometry(box.Vertices,box.Indices,12);
+    Geometry(ball.Vertices,ball.Indices,48);
+    Geometry(plane.Vertices,plane.Indices,2);
+    Geometry(ring.Vertices,ring.Indices,80);
+    Geometry(cylinder.Vertices,cylinder.Indices,32);
+    var rejected = false;
+    try { rk.SphereGeometry(1,1000,1000); } catch (e) { rejected = true; }
+    Check(rejected,"oversized primitive");
+    var a = rk.Group();
+    var b = rk.Group();
+    var child = rk.Mesh(box,rk.Material());
+    child.Position = math.Vec3.Create(1,0,0);
+    a.Position = math.Vec3.Create(3,0,0);
+    a.Rotation = math.Vec3.Create(0,0,math.Pi/2);
+    a.Add(child);
+    a.Add(child);
+    var p = child.WorldMatrix().TransformPoint(math.Vec3.Zero());
+    Check(a.ChildCount() == 1 && Near(p.X,3) && Near(p.Y,1), "transform composition");
+    b.Add(child);
+    Check(a.ChildCount() == 0 && b.ChildCount() == 1, "reparenting");
+    rejected = false;
+    try { child.Add(b); } catch (e) { rejected = true; }
+    Check(rejected, "cycle");
+    var cam = rk.PerspectiveCamera(60,0.1,100);
+    var point = math.Vec3.Create(0,0,-0.1);
+    Check(Near(cam.Projection(2,true).TransformPoint(point).Z,-1), "GL depth");
+    Check(Near(cam.Projection(2,false).TransformPoint(point).Z,0), "D3D depth");
+    var orbit = rk.OrbitControls(cam);
+    orbit.Rotate(34,2000);
+    orbit.Pan(9,8,640);
+    Check(Near(cam.Position.Distance(cam.Target),5), "orbit radius");
+    orbit.Zoom(100);
+    Check(Near(cam.Position.Distance(cam.Target),orbit.MinDistance), "zoom clamp");
+    var ortho = rk.OrthographicCamera(4);
+    var control = rk.OrbitControls(ortho);
+    control.Zoom(1);
+    Check(ortho.OrthoHeight < 4, "orthographic zoom");
+}
+
+def CheckRenderer(backend: string) {
+    var app = rk.Application(480,320,"RenderKit test",backend);
+    try {
+        var d = app.Device;
+        var scene = rk.Scene();
+        var camera = rk.OrthographicCamera(2);
+        var g = rk.PlaneGeometry(0.7,1);
+        var left = rk.Material(1,0,0);
+        left.Unlit = true;
+        var a = rk.Mesh(g,left);
+        a.Position = math.Vec3.Create(-0.5,0,0);
+        scene.Add(a);
+        var b = rk.Mesh(g,rk.Material(0,1,0));
+        b.Surface.Unlit = true;
+        b.Position = math.Vec3.Create(0.5,0,0);
+        scene.Add(b);
+        b.Visible = false;
+        app.Render(scene,camera);
+        Check(app.Graphics.DrawCalls == 1, "visible nodes");
+        b.Visible = true;
+        var mat = rk.FragmentMaterial(d,
+            "Texture2D tex:register(t0); SamplerState s_rkMap:register(s0); float4 u_test; " +
+            "float4 main(float4 p:SV_POSITION, float2 uv:TEXCOORD0):SV_TARGET " +
+            "{return float4(tex.Sample(s_rkMap,uv).r,u_test.y,uv.y,1);}");
+        var pixel = render.Image.Create(2,2);
+        pixel.Clear(0,255,0,255);
+        mat.Map = render.Texture.CreateFromImage(d,pixel);
+        var param = render.Uniform.Create(d,"u_test","Vec4");
+        mat.Set(param,[1,0,0,1]);
+        mat.SetVec4("u_test",0,1,0,1);
+        b.Surface = mat;
+        var target = render.RenderTarget.Create(d,128,128);
+        d.BeginFrame();
+        app.Graphics.Render(scene,camera,target);
+        d.EndFrame();
+        Check(app.Graphics.DrawCalls == 2, "shared geometry");
+        if (backend != "noop") {
+            var image = target.ReadImage();
+            Check(image.Width == 128 && image.Height == 128, "readback dimensions");
+            var red = image.GetPixel(32,64);
+            var green = image.GetPixel(96,64);
+            Check(red[0] > 240 && red[1] < 10 && green[1] > 240 && green[0] < 10, "model matrices and shader output");
+            Check(green[2] > 110 && green[2] < 145, "HLSL UV");
+            Check(image.GetPixel(96,40)[2] < image.GetPixel(96,85)[2], "readback orientation");
+        }
+        target.Dispose();
+        g.Dispose();
+        app.Render(scene,camera);
+    } finally { app.Close(); }
+}
+
+def main() {
+    CheckScene();
+    var backend = "noop";
+    if (os.Args().Length > 0) { backend = os.Args()[0]; }
+    CheckRenderer(backend);
+    stdio.Console.PrintLine("RenderKit tests passed (" + backend + ")");
+}

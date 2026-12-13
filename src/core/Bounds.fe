@@ -1,0 +1,104 @@
+import math;
+import stdio;
+
+// Axis-aligned box plus its circumscribed sphere. Treat cached bounds as read-only.
+export class Bounds {
+    var Min: math.Vec3;
+    var Max: math.Vec3;
+    var Center: math.Vec3;
+    var Half: math.Vec3;
+    var Radius: number;
+
+    def Bounds(low: math.Vec3, high: math.Vec3) {
+        this.Min = low;
+        this.Max = high;
+        this.Center = low.Add(high).Scale(0.5);
+        this.Half = high.Sub(low).Scale(0.5);
+        this.Radius = this.Half.Length();
+    }
+
+    def Merge(other: Bounds): Bounds {
+        var a = this.Min;
+        var b = other.Min;
+        var c = this.Max;
+        var d = other.Max;
+        return Bounds(math.Vec3.Create(math.Min(a.X,b.X),math.Min(a.Y,b.Y),math.Min(a.Z,b.Z)),
+                      math.Vec3.Create(math.Max(c.X,d.X),math.Max(c.Y,d.Y),math.Max(c.Z,d.Z)));
+    }
+
+    // Absolute values of the linear part handle shear and negative scale too.
+    def Transform(m: math.Mat4): Bounds {
+        var c = m.TransformPoint(this.Center);
+        var h = this.Half;
+        var x = m.TransformDirection(math.Vec3.UnitX());
+        var y = m.TransformDirection(math.Vec3.UnitY());
+        var z = m.TransformDirection(math.Vec3.UnitZ());
+        var r = math.Vec3.Create(math.Abs(x.X)*h.X+math.Abs(y.X)*h.Y+math.Abs(z.X)*h.Z,
+                                 math.Abs(x.Y)*h.X+math.Abs(y.Y)*h.Y+math.Abs(z.Y)*h.Z,
+                                 math.Abs(x.Z)*h.X+math.Abs(y.Z)*h.Y+math.Abs(z.Z)*h.Z);
+        return Bounds(c.Sub(r),c.Add(r));
+    }
+}
+
+export def Scan(bytes: ByteBuffer, offset: number, stride: number, count: number) {
+    if (count<1) { throw Error("missing positions for bounds"); }
+    var view = stdio.IO.ByteBufferView.New(bytes);
+    var x = view.GetFloat32(offset);
+    var y = view.GetFloat32(offset+4);
+    var z = view.GetFloat32(offset+8);
+    var u = x;
+    var v = y;
+    var w = z;
+    for (var i=1; i<count; i+=1) {
+        offset += stride;
+        var a = view.GetFloat32(offset);
+        var b = view.GetFloat32(offset+4);
+        var c = view.GetFloat32(offset+8);
+        if (a<x) { x = a; }
+        if (b<y) { y = b; }
+        if (c<z) { z = c; }
+        if (a>u) { u = a; }
+        if (b>v) { v = b; }
+        if (c>w) { w = c; }
+    }
+    return Bounds(math.Vec3.Create(x,y,z),math.Vec3.Create(u,v,w));
+}
+
+class Plane {
+    var Normal: math.Vec3;
+    var Absolute: math.Vec3;
+    var Offset: number;
+
+    def Plane(m: math.Mat4, row: number, sign: number, w = 1) {
+        var n = math.Vec3.Create(m.Get(3,0)*w+sign*m.Get(row,0),m.Get(3,1)*w+sign*m.Get(row,1),
+                                 m.Get(3,2)*w+sign*m.Get(row,2));
+        this.Offset = (m.Get(3,3)*w+sign*m.Get(row,3))/n.Length();
+        this.Normal = n.Normalize();
+        var d = this.Normal;
+        this.Absolute = math.Vec3.Create(math.Abs(d.X),math.Abs(d.Y),math.Abs(d.Z));
+    }
+}
+
+export class Frustum {
+    private var planes: Array<Plane> = [];
+
+    def Frustum(m: math.Mat4, homogeneous = false) {
+        this.planes.Add(Plane(m,0,1));
+        this.planes.Add(Plane(m,0,-1));
+        this.planes.Add(Plane(m,1,1));
+        this.planes.Add(Plane(m,1,-1));
+        var w = 0;
+        if (homogeneous) { w = 1; }
+        this.planes.Add(Plane(m,2,1,w));
+        this.planes.Add(Plane(m,2,-1));
+    }
+
+    def Intersects(box: Bounds) {
+        for (var i=0; i<6; i+=1) {
+            var p = this.planes[i];
+            var d = p.Normal.Dot(box.Center)+p.Offset+0.00001;
+            if (d < -box.Radius || (d<0 && d < -p.Absolute.Dot(box.Half))) { return false; }
+        }
+        return true;
+    }
+}

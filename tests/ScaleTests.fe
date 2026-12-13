@@ -1,0 +1,208 @@
+import rk from "../src/RenderKit";
+import math;
+import render;
+import os;
+import stdio;
+
+def Check(ok: bool, why: string) {
+    if (!ok) { throw Error(why); }
+}
+
+def Draw(app: rk.Application, scene: rk.Scene, camera: rk.OrthographicCamera, target: render.RenderTarget) {
+    app.Device.BeginFrame();
+    try { app.Graphics.Render(scene,camera,target); }
+    finally { app.Device.EndFrame(); }
+}
+
+def CheckCache(app: rk.Application, rt: render.RenderTarget) {
+    var scene = rk.Scene();
+    var camera = rk.OrthographicCamera(4);
+    var parent = rk.Group();
+    var mesh = rk.Mesh(rk.BoxGeometry(2,1,1),rk.Material());
+    var other = rk.Mesh(mesh.Geometry,mesh.Surface);
+    scene.Add(parent);
+    parent.Add(mesh);
+    scene.Add(other);
+    var box = mesh.Geometry.Bounds();
+    Check(box.Min.X==-1 && box.Max.Y==0.5 && math.Abs(box.Radius-math.Sqrt(1.5))<0.0001,"box and sphere");
+    Draw(app,scene,camera,rt);
+    var normal = mesh.NormalMatrix();
+    var sibling = other.WorldMatrix();
+    Draw(app,scene,camera,rt);
+    Check(app.Graphics.WorldUpdates==0 && normal==mesh.NormalMatrix(),"stationary cache");
+    parent.Scale = math.Vec3.Create(-2,3,1);
+    Draw(app,scene,camera,rt);
+    Check(app.Graphics.WorldUpdates==2 && other.WorldMatrix()==sibling,"subtree invalidation");
+    Check(mesh.NormalMatrix().Get(0,0)==-0.5 && mesh.BoundsAt(mesh.WorldMatrix()).Max.X==2,"mirrored bounds and normal");
+    scene.Add(mesh);
+    Check(mesh.WorldMatrix().Get(0,0)==1,"parent change");
+    mesh.Matrix = math.Mat4.Translate(math.Vec3.Create(0,0,6));
+    other.Position = math.Vec3.Create(0,0,-500);
+    Draw(app,scene,camera,rt);
+    Check(app.Graphics.Culled==2 && app.Graphics.DrawCalls==0,"near and far planes");
+    mesh.FrustumCulled = false;
+    Draw(app,scene,camera,rt);
+    Check(app.Graphics.DrawCalls==1,"custom displacement opt out");
+    mesh.Geometry.Dispose();
+}
+
+def CheckLOD(app: rk.Application, rt: render.RenderTarget) {
+    var lod = rk.LOD();
+    var shape = rk.BoxGeometry();
+    var near = rk.Mesh(shape,rk.Material(1,0,0));
+    var far = rk.Mesh(shape,rk.Material(0,1,0));
+    near.Surface.Unlit = true;
+    far.Surface.Unlit = true;
+    lod.AddLevel(near,0);
+    lod.AddLevel(far,5);
+    Check(lod.Select(4.99)==near && lod.Select(5)==far && lod.Select(4.9)==far &&
+          lod.Select(4.5)==far && lod.Select(4.49)==near,"LOD hysteresis");
+    var scene = rk.Scene();
+    var camera = rk.OrthographicCamera(4);
+    scene.Add(lod);
+    var sun = rk.DirectionalLight();
+    sun.Shadow = rk.Shadow();
+    sun.Shadow.Resolution = 64;
+    scene.Add(sun);
+    Draw(app,scene,camera,rt);
+    Check(lod.Level==1 && app.Graphics.DrawCalls==1 && app.Graphics.ShadowDrawCalls==1,"one LOD per view");
+    if (app.Device.GetBackend()!="noop") { Check(rt.ReadImage().GetPixel(128,128)[1]>240,"far LOD"); }
+    camera.Position = math.Vec3.Create(0,0,4);
+    Draw(app,scene,camera,rt);
+    Check(lod.Level==0,"LOD tracks camera");
+    if (app.Device.GetBackend()!="noop") { Check(rt.ReadImage().GetPixel(128,128)[0]>240,"near LOD"); }
+    shape.Dispose();
+}
+
+def CheckInstances(app: rk.Application, rt: render.RenderTarget) {
+    var scene = rk.Scene();
+    scene.EnvironmentIntensity = 0;
+    var camera = rk.OrthographicCamera(4);
+    var sun = rk.DirectionalLight();
+    sun.Direction = math.Vec3.Create(0.5,0,-1);
+    sun.Intensity = 3;
+    sun.Shadow = rk.Shadow();
+    sun.Shadow.Resolution = 256;
+    sun.Shadow.Size = 6;
+    sun.Shadow.Radius = 0;
+    scene.Add(sun);
+    var wall = rk.Mesh(rk.PlaneGeometry(4,4),rk.StandardMaterial());
+    wall.CastShadow = false;
+    scene.Add(wall);
+    var material = rk.StandardMaterial();
+    material.DoubleSided = false;
+    var batch = rk.InstancedMesh(rk.PlaneGeometry(0.38,0.38),material,3);
+    batch.Position = math.Vec3.UnitZ();
+    batch.SetMatrixAt(0,math.Mat4.Translate(math.Vec3.Create(-1,0,0)));
+    batch.SetColorAt(0,math.Vec3.UnitX());
+    batch.SetMatrixAt(1,math.Mat4.Scale(math.Vec3.Create(-1,1,1)));
+    batch.SetColorAt(1,math.Vec3.UnitY());
+    batch.SetMatrixAt(2,math.Mat4.Translate(math.Vec3.UnitX()));
+    batch.SetColorAt(2,math.Vec3.UnitZ(),0);
+    scene.Add(batch);
+    Draw(app,scene,camera,rt);
+    Check(app.Graphics.DrawCalls==2 && app.Graphics.ShadowDrawCalls==1,"instanced submissions");
+    if (app.Device.GetBackend()!="noop") {
+        var image = rt.ReadImage();
+        var red = image.GetPixel(64,128);
+        var green = image.GetPixel(128,128);
+        Check(red[0]>180 && red[1]<85 && green[0]<85 && green[1]>180,"instance colors and reflection");
+        Check(image.GetPixel(96,128)[0]<10 && image.GetPixel(160,128)[0]<10,"instance shadows");
+        Check(image.GetPixel(224,128)[0]>170,"masked instance casts no shadow");
+    }
+    batch.SetMatrixAt(0,math.Mat4.Translate(math.Vec3.Create(-1,1,0)));
+    batch.SetColorAt(0,math.Vec3.UnitZ());
+    Draw(app,scene,camera,rt);
+    if (app.Device.GetBackend()!="noop") {
+        var moved = rt.ReadImage();
+        Check(moved.GetPixel(64,64)[2]>180 && moved.GetPixel(64,64)[0]<85,"matrix and color edit");
+        Check(moved.GetPixel(96,64)[0]<10 && moved.GetPixel(96,128)[0]>170,"updated shadow");
+    }
+    for (var i=0; i<3; i+=1) { batch.SetMatrixAt(i,math.Mat4.Translate(math.Vec3.Create(2.45,0,0))); }
+    Draw(app,scene,camera,rt);
+    Check(app.Graphics.Culled==1 && app.Graphics.ShadowDrawCalls==1,"off-screen caster retained");
+    sun.Shadow.Center = math.Vec3.Create(20,0,0);
+    batch.SetMatrixAt(2,math.Mat4.Identity());
+    batch.SetColorAt(2,math.Vec3.One());
+    batch.Surface = rk.Material();
+    Draw(app,scene,camera,rt);
+    Check(app.Graphics.ShadowCulled==1 && app.Graphics.DrawCalls==2,"independent light frustum");
+    batch.Surface = rk.FragmentMaterial(app.Device,
+        "float4 main(float4 p:SV_POSITION,float4 uv:TEXCOORD0,float3 n:TEXCOORD1,"+
+        "float3 w:TEXCOORD2,float4 c:COLOR0):SV_TARGET { return c; }");
+    batch.SetColorAt(2,math.Vec3.UnitZ());
+    Draw(app,scene,camera,rt);
+    if (app.Device.GetBackend()!="noop") {
+        var rgb = rt.ReadImage().GetPixel(128,128);
+        Check(rgb[2]==255 && rgb[0]==0,"fragment instance color");
+    }
+    wall.Geometry.Dispose();
+    batch.Geometry.Dispose();
+}
+
+def Flush(d: render.Device) {
+    // Let deferred bgfx destruction retire and refresh the statistics snapshot.
+    for (var i=0; i<6; i+=1) { d.BeginFrame(); d.EndFrame(); }
+}
+
+def CheckAssets(app: rk.Application, rt: render.RenderTarget) {
+    var doc = render.GltfDocument.Load("tests/Rig.gltf");
+    var scene = rk.Scene();
+    var camera = rk.OrthographicCamera(4);
+    var d = app.Device;
+    var baseline: render.RenderStats;
+    for (var pass=0; pass<12; pass+=1) {
+        var asset = rk.GltfAsset(d,doc);
+        var a = asset.Instantiate();
+        var b = asset.Instantiate();
+        asset.Dispose();
+        var part = a.Child(0).Child(0) as rk.Mesh;
+        var copy = b.Child(0).Child(0) as rk.Mesh;
+        Check(part.Geometry==copy.Geometry && part.Surface.Map==copy.Surface.Map,"shared geometry and texture");
+        Check(part.Surface!=copy.Surface && part.Skin!=copy.Skin,"local material and skin");
+        scene.Add(a);
+        scene.Add(b);
+        a.Mixer.Play(a.Animations[0],false);
+        a.Mixer.Seek(2);
+        Check(part.Weights[0]!=copy.Weights[0] && !b.Mixer.LayerAt().Playing,"independent animation");
+        Draw(app,scene,camera,rt);
+        b.Dispose();
+        Check(scene.ChildCount()==1 && !part.Surface.Map.IsDisposed(),"other instance survives");
+        a.Child(2).Visible = false;
+        a.Position = math.Vec3.Create(-1.5,-2.5,0);
+        Draw(app,scene,camera,rt);
+        Check(app.Graphics.DrawCalls==1,"joint and morph move outside rest box");
+        if (pass==0 && d.GetBackend()!="noop") {
+            var pixel = rt.ReadImage().GetPixel(32,224);
+            Check(pixel[1]>240 && pixel[0]<10,"deformed edge pixel");
+        }
+        a.Mixer.Stop();
+        Draw(app,scene,camera,rt);
+        Check(app.Graphics.Culled==1,"rest pose outside camera");
+        a.Dispose();
+        a.Dispose();
+        Check(scene.ChildCount()==0 && part.Surface.Map.IsDisposed(),"last owner releases textures");
+        Flush(d);
+        var stats = d.GetStats();
+        if (pass==0) { baseline = stats; }
+        Check(stats.Textures==baseline.Textures && stats.TextureBytes==baseline.TextureBytes &&
+              stats.TargetBytes==baseline.TargetBytes && stats.FrameBuffers==baseline.FrameBuffers &&
+              stats.VertexBuffers==baseline.VertexBuffers && stats.IndexBuffers==baseline.IndexBuffers,
+              "stable GPU resources after unload");
+    }
+}
+
+def main() {
+    var backend = "d3d11";
+    if (os.Args().Length>0) { backend = os.Args()[0]; }
+    var app = rk.Application(320,240,"RenderKit scale",backend);
+    try {
+        var rt = render.RenderTarget.Create(app.Device,256,256);
+        CheckCache(app,rt);
+        CheckLOD(app,rt);
+        CheckInstances(app,rt);
+        CheckAssets(app,rt);
+        rt.Dispose();
+    } finally { app.Close(); }
+    stdio.Console.PrintLine("Scale tests passed ("+backend+")");
+}

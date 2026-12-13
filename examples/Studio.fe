@@ -1,0 +1,124 @@
+import rk from "../src/RenderKit";
+import math;
+import render;
+import stdio;
+import os;
+
+def Lamp(r: number, g: number, b: number, gain: number) {
+    var m = rk.Material(r,g,b);
+    m.Unlit = true;
+    m.Emission = gain;
+    return m;
+}
+
+def Place(parent: rk.Group, item: rk.Mesh, x: number, y: number, z: number) {
+    item.Position = math.Vec3.Create(x,y,z);
+    parent.Add(item);
+}
+
+// The static contact patch uses the red occlusion channel. G and B leave
+// the material's roughness and metalness unchanged.
+def ContactMap(device: render.Device) {
+    var pixels = render.Image.Create(64,64);
+    for (var y=0; y<64; y+=1) {
+        for (var x=0; x<64; x+=1) {
+            var dx = (x-31.5)/32;
+            var dy = (y-31.5)/32;
+            var ao = 1-math.Exp(-8*(dx*dx+dy*dy));
+            pixels.SetPixel(x,y,math.Round(ao*255),255,255,255);
+        }
+    }
+    return render.Texture.CreateFromImage(device,pixels);
+}
+
+def Pedestal(scene: rk.Scene, contact: render.Texture, x: number, z: number, h: number, r: number, light: rk.Material) {
+    var metal = rk.StandardMaterial(0.19,0.22,0.32,0.75,0.29);
+    var trim = rk.StandardMaterial(0.63,0.67,0.78,1,0.21);
+    var cap = rk.StandardMaterial(0.19,0.22,0.32,0.83,0.32);
+    cap.OrmMap = contact;
+    Place(scene,rk.Mesh(rk.CylinderGeometry(r,h-0.01,96),metal),x,(h-0.01)/2,z);
+    Place(scene,rk.Mesh(rk.CylinderGeometry(r,0.01,96),cap),x,h-0.005,z);
+    Place(scene,rk.Mesh(rk.CylinderGeometry(r*1.001,0.029,96),light),x,h-0.098,z);
+    Place(scene,rk.Mesh(rk.CylinderGeometry(r*1.002,0.018,96),trim),x,0.045,z);
+    Place(scene,rk.Mesh(rk.TorusGeometry(r*0.88,0.008,96,8),light),x,h+0.002,z);
+}
+
+def Populate(scene: rk.Scene, d: render.Device, samples: Array<rk.StandardMaterial>) {
+    var aqua = Lamp(0.14,0.86,1,5);
+    var gold = Lamp(1,0.62,0.26,5);
+    var pink = Lamp(1,0.25,0.43,5);
+    var contact = ContactMap(d);
+    var sky = stdio.IO.ReadAllText("examples/Backdrop.hlsl");
+    var backdrop = rk.FragmentMaterial(d,sky +
+        "float4 main(float4 p:SV_POSITION,float2 uv:TEXCOORD0,float3 n:TEXCOORD1,float3 w:TEXCOORD2):SV_TARGET " +
+        "{ return float4(sky(normalize(w-u_rkEye.xyz)),1); }");
+    var floor = rk.FragmentMaterial(d,sky+stdio.IO.ReadAllText("examples/Floor.hlsl"));
+    Place(scene,rk.Mesh(rk.SphereGeometry(38),backdrop),0,0,0);
+    var ground = rk.Mesh(rk.PlaneGeometry(64,64),floor);
+    ground.Rotation = math.Vec3.Create(-math.Pi/2,0,0);
+    scene.Add(ground);
+
+    var arch = rk.Mesh(rk.TorusGeometry(1.53,0.021,160,12),gold);
+    arch.Rotation = math.Vec3.Create(math.Pi/2,0,0);
+    Place(scene,arch,0,1.68,-1.68);
+    Pedestal(scene,contact,0,0,0.78,1.07,gold);
+    Pedestal(scene,contact,-1.99,0.28,0.43,0.78,aqua);
+    Pedestal(scene,contact,1.99,0.28,0.43,0.78,pink);
+
+    samples.Add(rk.StandardMaterial(0.08,0.77,0.88,0.14,0.22));
+    samples.Add(rk.StandardMaterial(1,0.72,0.36,1,0.19));
+    samples.Add(rk.StandardMaterial(0.98,0.19,0.34,0.36,0.54));
+    var sphere = rk.SphereGeometry(1,128,80);
+    for (var i=0; i<3; i+=1) {
+        var ball = rk.Mesh(sphere,samples[i]);
+        var radius = 0.68;
+        var y = 0.43;
+        var z = 0.28;
+        if (i == 1) { radius = 0.96; y = 0.78; z = 0; }
+        ball.Scale = math.Vec3.One().Scale(radius);
+        Place(scene,ball,(i-1)*1.99,y+radius,z);
+    }
+}
+
+def main() {
+    var args = os.Args();
+    var app = rk.Application(1200,760,"RenderKit   /   Studio     B  Bloom     E  Environment     R  Roughness     M  Metalness","d3d11");
+    try {
+        var scene = rk.Scene();
+        var sun = rk.DirectionalLight();
+        sun.Direction = math.Vec3.Create(0.55,-0.85,-0.65);
+        scene.Add(sun);
+        scene.Hdr = true;
+        scene.Bloom = 0.52;
+        scene.BloomThreshold = 1.3;
+        sun.Intensity = 1.7;
+        var path = "examples/Studio.hdr";
+        if (args.Length > 0 && args[0] != "capture") { path = args[0]; }
+        scene.Environment = render.Texture.LoadHdr(app.Device,path);
+        var camera = rk.PerspectiveCamera(32);
+        camera.Position = math.Vec3.Create(0,2.88,7.68);
+        camera.Target = math.Vec3.Create(0,1.37,0);
+        var controls = rk.OrbitControls(camera);
+        controls.MinDistance = 3;
+        controls.MaxDistance = 16;
+        var samples: Array<rk.StandardMaterial> = [];
+        Populate(scene,app.Device,samples);
+        var capture = args.Length == 2 && args[0] == "capture";
+        while (capture || app.Poll(controls)) {
+            if (app.WasPressed("B")) { scene.Bloom = 0.52-scene.Bloom; }
+            if (app.WasPressed("E")) { scene.EnvironmentIntensity = 1-scene.EnvironmentIntensity; }
+            if (app.WasPressed("R")) { samples[1].Roughness = 1-samples[1].Roughness; }
+            if (app.WasPressed("M")) { samples[1].Metalness = 1-samples[1].Metalness; }
+            if (capture) {
+                var target = render.RenderTarget.Create(app.Device,2400,1520);
+                app.Device.BeginFrame();
+                app.Graphics.Render(scene,camera,target);
+                app.Device.EndFrame();
+                target.ReadImage().SampleRect(0,0,2400,1520,1200,760).SavePng(args[1]);
+                target.Dispose();
+                break;
+            }
+            app.Render(scene,camera);
+        }
+    } finally { app.Close(); }
+}

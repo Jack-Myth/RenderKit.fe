@@ -1,0 +1,322 @@
+import rk from "../src/RenderKit";
+import render;
+import math;
+import os;
+import stdio;
+
+def Check(ok: bool, why: string) {
+    if (!ok) { throw Error(why); }
+}
+
+def Capture(app: rk.Application, scene: rk.Scene, camera: rk.OrthographicCamera, rt: render.RenderTarget): render.Image {
+    app.Device.BeginFrame();
+    try { app.Graphics.Render(scene,camera,rt); }
+    finally { app.Device.EndFrame(); }
+    if (app.Device.GetBackend()=="noop") { return null; }
+    return rt.ReadImage();
+}
+
+def CheckImport(app: rk.Application, rt: render.RenderTarget) {
+    var model = rk.LoadGltf(app.Device,"tests/Punctual.gltf");
+    Check(model.Warnings.Length==0 && model.Lights.Length==3,"required KHR_lights_punctual");
+    var point = model.Lights[0];
+    var spot = model.Lights[1];
+    var sun = model.Lights[2];
+    Check(point is rk.PointLight && spot is rk.SpotLight && sun is rk.DirectionalLight,"Blender light types");
+    Check(spot.Name=="SPOT" && spot.Color.Y==0.5 && point.Color.Z==0.25,"linear colors");
+    Check(math.Abs(spot.InnerAngle-0.45)<0.0001 && math.Abs(spot.OuterAngle-0.6)<0.0001,"Blender cone");
+    Check(math.Abs(point.Intensity-108.702826)<0.001 && point.Intensity==spot.Intensity && sun.Intensity==1366,"cd / lux");
+    model.Position = math.Vec3.UnitX();
+    var m = spot.WorldMatrix();
+    Check(m.TransformPoint(math.Vec3.Zero()).Sub(math.Vec3.Create(2,3,2)).Length()<0.0001,"inherited position");
+    Check(m.TransformDirection(spot.Direction).Y < -0.999,"Blender local -Z");
+    var scene = rk.Scene();
+    scene.Add(model);
+    Capture(app,scene,rk.OrthographicCamera(),rt);
+    Check(app.Graphics.LightCount==3,"imported lights active");
+}
+
+def CheckLights(app: rk.Application, rt: render.RenderTarget) {
+    var scene = rk.Scene();
+    scene.EnvironmentIntensity = 0;
+    var camera = rk.OrthographicCamera(4);
+    var plane = rk.Mesh(rk.PlaneGeometry(4,4),rk.StandardMaterial());
+    scene.Add(plane);
+    var rig = rk.Group();
+    var a = rk.DirectionalLight();
+    a.Color = math.Vec3.UnitX();
+    var b = rk.DirectionalLight();
+    b.Color = math.Vec3.UnitZ();
+    rig.Add(b);
+    scene.Add(a);
+    scene.Add(rig);
+    var image = Capture(app,scene,camera,rt);
+    Check(app.Graphics.LightCount==2,"collected directions");
+    if (image!=null) {
+        var both = image.GetPixel(128,128);
+        Check(both[0]>120 && both[1]==0 && both[2]==both[0],"two colored lights");
+        a.Intensity = 0.25;
+        rig.Visible = false;
+        var red = Capture(app,scene,camera,rt).GetPixel(128,128);
+        Check(red[0]>60 && red[0]<100 && red[2]==0,"independent intensity / parent visibility");
+        a.Visible = false;
+        rig.Visible = true;
+        var blue = Capture(app,scene,camera,rt).GetPixel(128,128);
+        Check(blue[2]==both[2] && blue[0]==0,"independent switch");
+        rig.Rotation = math.Vec3.Create(0,math.Pi,0);
+        Check(Capture(app,scene,camera,rt).GetPixel(128,128)[2]==0,"parent rotation");
+    }
+    scene.Remove(a);
+    scene.Remove(rig);
+    var point = rk.PointLight();
+    point.Position = math.Vec3.UnitZ();
+    scene.Add(point);
+    point.Scale = math.Vec3.Zero();
+    Capture(app,scene,camera,rt);
+    Check(app.Graphics.LightCount==0,"zero scale hides light");
+    point.Scale = math.Vec3.One();
+    var near = Capture(app,scene,camera,rt);
+    if (near!=null) {
+        point.Position = math.Vec3.Create(0,0,2);
+        var far = Capture(app,scene,camera,rt);
+        var ratio = math.Pow(near.GetPixel(128,128)[0]/far.GetPixel(128,128)[0],2.2);
+        Check(math.Abs(ratio-4)<0.16,"inverse square");
+        point.Range = 2;
+        Check(Capture(app,scene,camera,rt).GetPixel(128,128)[0]==0,"finite range");
+        point.Position = math.Vec3.Create(1/128,-1/128,0);
+        Check(Capture(app,scene,camera,rt).GetPixel(128,128)[0]==0,"light center");
+    }
+    scene.Remove(point);
+    var spot = rk.SpotLight();
+    spot.Position = math.Vec3.UnitZ();
+    spot.InnerAngle = 0.2;
+    spot.OuterAngle = 0.6;
+    scene.Add(spot);
+    var cone = Capture(app,scene,camera,rt);
+    if (cone!=null) {
+        var edge = cone.GetPixel(156,128)[0];
+        Check(cone.GetPixel(138,128)[0]>edge+20 && edge>20 && cone.GetPixel(175,128)[0]==0,"soft cone");
+        spot.Direction = math.Vec3.Create(1,0,-1);
+        var aimed = Capture(app,scene,camera,rt);
+        Check(aimed.GetPixel(128,128)[0]==0 && aimed.GetPixel(192,128)[0]>60,"aimed spot");
+    }
+    spot.InnerAngle = spot.OuterAngle;
+    var failed = false;
+    try { Capture(app,scene,camera,rt); } catch (e) { failed = true; }
+    Check(failed,"invalid cone");
+}
+
+def CheckFaces(app: rk.Application) {
+    var d = app.Device;
+    var cube = render.Texture.CreateCube(d,8);
+    var targets: Array<render.RenderTarget> = [];
+    d.BeginFrame();
+    try {
+        for (var i=0; i<6; i+=1) {
+            var face = render.RenderTarget.CreateCubeFace(d,cube,i,false);
+            targets.Add(face);
+            d.BeginPass(face,{Color:[i/5,0,0,1]});
+            d.EndPass();
+        }
+    } finally { d.EndFrame(); }
+    cube.Dispose();
+    for (var i=0; i<6; i+=1) {
+        if (d.GetBackend()!="noop") {
+            Check(math.Abs(targets[i].ReadImage().GetPixel(4,4)[0]-51*i)<=1,"cube face readback");
+        }
+        targets[i].Dispose();
+    }
+}
+
+def CheckVolumes(app: rk.Application, rt: render.RenderTarget) {
+    var scene = rk.Scene();
+    scene.EnvironmentIntensity = 0;
+    var camera = rk.OrthographicCamera(4);
+    var rig = rk.Group();
+    scene.Add(rig);
+    var ground = rk.Mesh(rk.PlaneGeometry(4,4),rk.StandardMaterial());
+    ground.Position = math.Vec3.Create(0,0,-2);
+    ground.CastShadow = false;
+    rig.Add(ground);
+    var blocker = rk.Mesh(rk.BoxGeometry(0.17,0.17,0.15),rk.Material());
+    blocker.Position = math.Vec3.Create(0.375,0.25,-1);
+    rig.Add(blocker);
+    var map = rk.Shadow();
+    map.Resolution = 256;
+    map.Radius = 0;
+    map.Far = 4;
+    var spot = rk.SpotLight();
+    spot.Intensity = 10;
+    spot.Shadow = map;
+    spot.InnerAngle = 0.55;
+    rig.Add(spot);
+    var im = Capture(app,scene,camera,rt);
+    Check(app.Graphics.ShadowPasses==1,"spot pass");
+    if (im!=null) {
+        Check(im.GetPixel(176,96)[0]<10 && im.GetPixel(80,96)[0]>150,"spot occluder");
+        map.Near = 1.2;
+        Check(Capture(app,scene,camera,rt).GetPixel(176,96)[0]>150,"near clip");
+        map.Near = 0.05;
+        map.Far = 1.8;
+        Check(Capture(app,scene,camera,rt).GetPixel(176,96)[0]>150,"far clip");
+        map.Far = 4;
+        blocker.Surface.Opacity = 0;
+        Check(Capture(app,scene,camera,rt).GetPixel(176,96)[0]>150,"masked spot caster");
+        blocker.Surface.Opacity = 1;
+    }
+    rig.Remove(spot);
+    var point = rk.PointLight();
+    point.Intensity = 10;
+    point.Shadow = map;
+    scene.Add(point);
+    // Rotate both caster and receiver, keeping an off-axis shadow at the
+    // same pixel. Checking the opposite side catches mirrored cube faces.
+    for (var i=0; i<6; i+=1) {
+        rig.Rotation = math.Vec3.Create(0,i*math.Pi/2,0);
+        if (i>=4) { rig.Rotation = math.Vec3.Create((2*i-9)*math.Pi/2,0,0); }
+        var world = rig.WorldMatrix();
+        camera.Position = world.TransformDirection(math.Vec3.Create(0,0,4));
+        camera.Up = world.TransformDirection(math.Vec3.UnitY());
+        var face = Capture(app,scene,camera,rt);
+        Check(app.Graphics.ShadowPasses==6 && app.Graphics.ShadowDrawCalls==1 &&
+              app.Graphics.ShadowCulled==5,"six cube frusta, one visible face");
+        if (face!=null) {
+            Check(face.GetPixel(176,96)[0]<10 && face.GetPixel(80,96)[0]>150,"off-axis point shadow");
+        }
+    }
+    scene.ShadowBudget = 5;
+    rig.Add(spot);
+    Capture(app,scene,camera,rt);
+    Check(app.Graphics.LightCount==2 && app.Graphics.ShadowPasses==1 && app.Graphics.DroppedShadows==1,"budget preserves lights");
+}
+
+def CheckCascades(app: rk.Application, rt: render.RenderTarget) {
+    var scene = rk.Scene();
+    scene.EnvironmentIntensity = 0;
+    var camera = rk.OrthographicCamera(4,1,121);
+    var ground = rk.Mesh(rk.PlaneGeometry(12,12),rk.StandardMaterial());
+    ground.CastShadow = false;
+    scene.Add(ground);
+    var box = rk.Mesh(rk.BoxGeometry(0.48,0.6,0.2),rk.Material());
+    box.Position = math.Vec3.UnitZ();
+    scene.Add(box);
+    var red = rk.DirectionalLight();
+    red.Direction = math.Vec3.Create(0.75,0,-1);
+    red.Color = math.Vec3.UnitX();
+    red.Shadow = rk.Shadow();
+    red.Shadow.Resolution = 512;
+    red.Shadow.Cascades = 4;
+    red.Shadow.Radius = 1;
+    red.Shadow.MaxDistance = 121;
+    scene.Add(red);
+    var blue = rk.DirectionalLight();
+    blue.Direction = math.Vec3.Create(-0.75,0,-1);
+    blue.Color = math.Vec3.UnitZ();
+    blue.Shadow = rk.Shadow();
+    blue.Shadow.Resolution = 128;
+    scene.Add(blue);
+    camera.Position = math.Vec3.Create(0,0,31);
+    var image = Capture(app,scene,camera,rt);
+    Check(app.Graphics.ShadowPasses==5 && app.Graphics.DroppedShadows==0,"four cascades plus second sun");
+    if (image!=null) {
+        var left = image.GetPixel(80,128);
+        var right = image.GetPixel(176,128);
+        Check(left[0]>110 && left[2]<32 && right[0]<8 && right[2]>110,"independent shadowed colors");
+        blue.Visible = false;
+        for (var i=0; i<3; i+=1) {
+            var split = 31+30*i;
+            camera.Position = math.Vec3.Create(0,0,split-0.005);
+            var before = Capture(app,scene,camera,rt);
+            camera.Position = math.Vec3.Create(0,0,split+0.005);
+            var after = Capture(app,scene,camera,rt);
+            Check(after.GetPixel(176,128)[0]<8 && after.GetPixel(80,128)[0]>110,"shadow across split");
+            for (var x=146; x<210; x+=1) {
+                Check(math.Abs(before.GetPixel(x,128)[0]-after.GetPixel(x,128)[0])<8,"cascade seam");
+            }
+        }
+        scene.ShadowDebug = 1;
+        var debug = Capture(app,scene,camera,rt).GetPixel(80,128);
+        Check(debug[0]>debug[2] && debug[1]>debug[2],"fourth cascade overlay");
+        scene.ShadowDebug = 0;
+        camera.Position = math.Vec3.Create(0,0,50);
+        var fixed = Capture(app,scene,camera,rt);
+        camera.Position = math.Vec3.Create(0.001,0,50);
+        camera.Target = math.Vec3.Create(0.001,0,0);
+        var shifted = Capture(app,scene,camera,rt);
+        for (var x=146; x<210; x+=1) {
+            Check(math.Abs(fixed.GetPixel(x,128)[0]-shifted.GetPixel(x,128)[0])<8,"sub-texel pan");
+        }
+        var perspective = rk.PerspectiveCamera(35,0.05,200);
+        perspective.Position = math.Vec3.Create(0,0,5);
+        app.Device.BeginFrame();
+        try { app.Graphics.Render(scene,perspective,rt); }
+        finally { app.Device.EndFrame(); }
+        var fitted = rt.ReadImage();
+        Check(fitted.GetPixel(188,128)[0]<20 && fitted.GetPixel(68,128)[0]>110,"perspective splits");
+    }
+    blue.Visible = true;
+    scene.ShadowBudget = 3;
+    Capture(app,scene,camera,rt);
+    Check(app.Graphics.DroppedShadows==1 && app.Graphics.ShadowPasses==1,"atomic cascade reservation");
+}
+
+def CheckLimits(app: rk.Application, rt: render.RenderTarget) {
+    var scene = rk.Scene();
+    scene.EnvironmentIntensity = 0;
+    scene.ShadowBudget = 18;
+    var camera = rk.OrthographicCamera(4);
+    var ground = rk.Mesh(rk.PlaneGeometry(4,4),rk.StandardMaterial());
+    ground.CastShadow = false;
+    scene.Add(ground);
+    var blocker = rk.Mesh(rk.BoxGeometry(0.22,0.22,0.22),rk.Material());
+    blocker.Position = math.Vec3.Create(0.375,0,1);
+    scene.Add(blocker);
+    var map = rk.Shadow();
+    map.Resolution = 128;
+    map.Size = 4;
+    map.Radius = 0;
+    for (var i=0; i<16; i+=1) {
+        var light: rk.Light;
+        if (i<6) {
+            light = rk.DirectionalLight();
+            light.Direction = math.Vec3.Create(0.375,0,-1);
+        } else {
+            light = rk.PointLight();
+            light.Position = math.Vec3.Create(0,0,2);
+        }
+        if (i<9) { light.Shadow = map; }
+        light.Color = math.Vec3.UnitY();
+        if (i==5) { light.Color = math.Vec3.UnitX(); }
+        if (i==7) { light.Color = math.Vec3.UnitZ(); }
+        scene.Add(light);
+    }
+    var im = Capture(app,scene,camera,rt);
+    Check(app.Graphics.LightCount==16 && app.Graphics.ShadowPasses==18 &&
+          app.Graphics.DroppedShadows==1,"all map slots occupied");
+    if (im!=null) {
+        var shade = im.GetPixel(176,128);
+        var lit = im.GetPixel(80,128);
+        Check(shade[0]<10 && shade[2]<10 && lit[0]>100 && lit[2]>50,"last 2D and cube sampler slots");
+    }
+    scene.Add(rk.DirectionalLight());
+    var failed = false;
+    try { Capture(app,scene,camera,rt); } catch (e) { failed = true; }
+    Check(failed,"light overflow");
+}
+
+def main() {
+    var backend = "d3d11";
+    if (os.Args().Length>0) { backend = os.Args()[0]; }
+    var app = rk.Application(320,240,"Punctual lights",backend);
+    try {
+        var rt = render.RenderTarget.Create(app.Device,256,256);
+        CheckImport(app,rt);
+        CheckLights(app,rt);
+        CheckFaces(app);
+        CheckVolumes(app,rt);
+        CheckCascades(app,rt);
+        CheckLimits(app,rt);
+        rt.Dispose();
+    } finally { app.Close(); }
+    stdio.Console.PrintLine("Punctual tests passed ("+backend+")");
+}

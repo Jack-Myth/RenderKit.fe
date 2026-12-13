@@ -1,0 +1,257 @@
+import math;
+import render;
+import stdio;
+import spatial from "./Bounds";
+
+// Layouts for the built-in HLSL programs. The skin streams exist only on rigged geometry.
+export def Layout(skin = false) {
+    var attrs = array();
+    attrs.Add({Semantic:"Position",Type:"Float",Count:3});
+    attrs.Add({Semantic:"Normal",Type:"Float",Count:3});
+    attrs.Add({Semantic:"TexCoord0",Type:"Float",Count:2});
+    attrs.Add({Semantic:"TexCoord1",Type:"Float",Count:2});
+    attrs.Add({Semantic:"Tangent",Type:"Float",Count:4});
+    attrs.Add({Semantic:"Color0",Type:"Float",Count:4});
+    if (skin) {
+        attrs.Add({Semantic:"Indices",Type:"Float",Count:4});
+        attrs.Add({Semantic:"Weight",Type:"Float",Count:4});
+    }
+    return render.VertexLayout.Create(attrs);
+}
+
+export class Geometry {
+    var Vertices: ByteBuffer;
+    var Indices: ByteBuffer;
+    var Format: render.VertexLayout;
+    var Wide: bool;
+    var RequiredJoints: number;
+    var MorphCount: number;
+    var Deltas: ByteBuffer;
+    var Width: number;
+    private var texture: render.Texture;
+    private var vb: render.VertexBuffer;
+    private var ib: render.IndexBuffer;
+
+    def Geometry(format: render.VertexLayout, vertices: ByteBuffer, indices: ByteBuffer, wide = false) {
+        this.Format = format;
+        this.Vertices = vertices;
+        this.Indices = indices;
+        this.Wide = wide;
+    }
+
+    private var box: spatial.Bounds;
+    private var offsets: Array<spatial.Bounds> = [];
+
+    def Bounds() {
+        if (this.box == null) {
+            var stride = this.Format.Stride;
+            var count = this.Vertices.Length/stride;
+            this.box = spatial.Scan(this.Vertices,0,stride,count);
+            // Morph texels are packed as position, normal, tangent for each vertex.
+            for (var i=0; i<this.MorphCount; i+=1) {
+                this.offsets.Add(spatial.Scan(this.Deltas,i*count*48,48,count));
+            }
+        }
+        return this.box;
+    }
+
+    def DeformedBounds(weights: Array<number>) {
+        var box = this.Bounds();
+        if (this.MorphCount==0) { return box; }
+        if (weights.Length!=this.MorphCount) { throw Error("morph weight count mismatch"); }
+        var low = box.Min;
+        var high = box.Max;
+        for (var i=0; i<weights.Length; i+=1) {
+            var f = weights[i];
+            var delta = this.offsets[i];
+            if (f>0) {
+                low = low.Add(delta.Min.Scale(f));
+                high = high.Add(delta.Max.Scale(f));
+            } else if (f<0) {
+                low = low.Add(delta.Max.Scale(f));
+                high = high.Add(delta.Min.Scale(f));
+            }
+        }
+        return spatial.Bounds(low,high);
+    }
+
+    def Targets(device: render.Device) {
+        if (this.texture == null || this.texture.IsDisposed()) {
+            this.texture = render.Texture.Create(device,this.Width,this.Deltas.Length/(16*this.Width),
+                "RGBA32F",this.Deltas,{MinFilter:"point",MagFilter:"point"});
+        }
+        return this.texture;
+    }
+
+    def Bind(device: render.Device, first = 0, count = -1) {
+        if (this.vb == null || this.vb.IsDisposed()) {
+            this.vb = render.VertexBuffer.Create(device,this.Format,this.Vertices);
+        }
+        if (this.ib == null || this.ib.IsDisposed()) {
+            this.ib = render.IndexBuffer.Create(device,this.Indices,this.Wide);
+        }
+        device.SetVertexBuffer(this.vb);
+        device.SetIndexBuffer(this.ib,first,count);
+    }
+
+    def Dispose() {
+        if (this.vb != null) { this.vb.Dispose(); }
+        if (this.ib != null) { this.ib.Dispose(); }
+        if (this.texture != null) { this.texture.Dispose(); }
+    }
+}
+
+export def FromMesh(mesh: render.Mesh) {
+    var layout = Layout(mesh.RequiredJoints>0);
+    var g = Geometry(layout,mesh.PackVertices(layout),mesh.GetIndices(),mesh.Is32BitIndex);
+    g.RequiredJoints = mesh.RequiredJoints;
+    g.MorphCount = mesh.MorphCount;
+    if (g.MorphCount > 32) { throw Error("RenderKit supports up to 32 morph targets per mesh"); }
+    if (g.MorphCount > 0) {
+        g.Width = math.Min(2048,mesh.VertexCount*3);
+        g.Deltas = mesh.PackMorphTargets(g.Width);
+    }
+    return g;
+}
+
+class Builder {
+    var format: render.VertexLayout;
+    var vertices: stdio.IO.ByteBufferView;
+    var indices: stdio.IO.ByteBufferView;
+    var count: number;
+    var offset: number;
+
+    def Builder(vertexCount: number, indexCount: number) {
+        if (vertexCount > 65536) { throw Error("primitive exceeds 16-bit vertex limit"); }
+        this.format = Layout();
+        this.vertices = stdio.IO.ByteBufferView.New(ByteBuffer(vertexCount * this.format.Stride));
+        this.indices = stdio.IO.ByteBufferView.New(ByteBuffer(indexCount * 2));
+    }
+
+    def Vertex(x: number, y: number, z: number, nx: number, ny: number, nz: number, u: number, v: number) {
+        var p = this.count * this.format.Stride;
+        var b = this.vertices;
+        b.SetFloat32(p, x);       b.SetFloat32(p+4, y);    b.SetFloat32(p+8, z);
+        b.SetFloat32(p+12, nx);   b.SetFloat32(p+16, ny);  b.SetFloat32(p+20, nz);
+        b.SetFloat32(p+24, u);    b.SetFloat32(p+28, v);
+        for (var i = 56; i < this.format.Stride; i += 4) { b.SetFloat32(p+i, 1); }
+        this.count += 1;
+    }
+
+    def Triangle(a: number, b: number, c: number) {
+        this.indices.SetUInt16(this.offset, a);
+        this.indices.SetUInt16(this.offset + 2, b);
+        this.indices.SetUInt16(this.offset + 4, c);
+        this.offset += 6;
+    }
+
+    // A face is a 2x2 grid. right cross up points outwards.
+    def Face(center: math.Vec3, right: math.Vec3, up: math.Vec3) {
+        var n = right.Cross(up).Normalize();
+        var first = this.count;
+        for (var j = 0; j <= 1; j += 1) {
+            for (var i = 0; i <= 1; i += 1) {
+                var p = center.Add(right.Scale(i-0.5)).Add(up.Scale(j-0.5));
+                this.Vertex(p.X, p.Y, p.Z, n.X, n.Y, n.Z, i, 1-j);
+            }
+        }
+        this.Triangle(first, first+1, first+2);
+        this.Triangle(first+1, first+3, first+2);
+    }
+
+    def Finish() {
+        if (this.offset != this.indices.Buffer.Length || this.count * this.format.Stride != this.vertices.Buffer.Length) {
+            throw Error("incomplete geometry");
+        }
+        return Geometry(this.format,this.vertices.Buffer, this.indices.Buffer);
+    }
+}
+
+def Positive(n: number) {
+    if (!math.IsFinite(n) || n <= 0) { throw Error("expected positive dimension"); }
+}
+
+def Segments(n: number, minimum: number) {
+    if (!math.IsFinite(n) || n < minimum || math.Floor(n) != n) { throw Error("invalid segment count"); }
+}
+
+export def Plane(width: number, height: number) {
+    Positive(width); Positive(height);
+    var b = Builder(4, 6);
+    b.Face(math.Vec3.Zero(), math.Vec3.Create(width,0,0), math.Vec3.Create(0,height,0));
+    return b.Finish();
+}
+
+export def Box(width: number, height: number, depth: number) {
+    Positive(width); Positive(height); Positive(depth);
+    var b = Builder(24, 36);
+    var x = math.Vec3.Create(width,0,0);
+    var y = math.Vec3.Create(0,height,0);
+    var z = math.Vec3.Create(0,0,depth);
+    b.Face(z.Scale(0.5), x, y);
+    b.Face(z.Scale(-0.5), x.Scale(-1), y);
+    b.Face(x.Scale(0.5), z.Scale(-1), y);
+    b.Face(x.Scale(-0.5), z, y);
+    b.Face(y.Scale(0.5), x, z.Scale(-1));
+    b.Face(y.Scale(-0.5), x, z);
+    return b.Finish();
+}
+
+// Revolve a circular profile about Y. Duplicate UV seams, omit pole degenerates.
+export def RoundSurface(major: number, radius: number, sides: number, rows: number) {
+    Positive(radius);
+    var sphere = major == 0;
+    Segments(sides, 3);
+    Segments(rows, 2);
+    var bands = rows;
+    if (sphere) { bands -= 1; }
+    var b = Builder((sides+1)*(rows+1), 6*sides*bands);
+    for (var j = 0; j <= rows; j += 1) {
+        var v = j / rows;
+        var angle = v * math.Tau;
+        if (sphere) { angle = (v-0.5) * math.Pi; }
+        var ny = math.Sin(angle);
+        var nr = math.Cos(angle);
+        var r = major + radius*nr;
+        for (var i = 0; i <= sides; i += 1) {
+            var u = i/sides;
+            var x = math.Sin(u*math.Tau);
+            var z = math.Cos(u*math.Tau);
+            var k = b.count;
+            b.Vertex(r*x, radius*ny, r*z, nr*x, ny, nr*z, u, 1-v);
+            if (i < sides && j < rows) {
+                if (!sphere || j > 0) { b.Triangle(k, k+1, k+sides+1); }
+                if (!sphere || j < rows-1) { b.Triangle(k+1, k+sides+2, k+sides+1); }
+            }
+        }
+    }
+    return b.Finish();
+}
+
+export def Cylinder(radius: number, height: number, sides: number) {
+    Positive(radius); Positive(height); Segments(sides, 3);
+    var b = Builder(4*(sides+1)+2, sides*12);
+    for (var j = 0; j < 2; j += 1) {
+        var sign = 2*j-1;
+        var y = sign*height/2;
+        var center = b.count;
+        b.Vertex(0,y,0, 0,sign,0, 0.5,0.5);
+        for (var i = 0; i <= sides; i += 1) {
+            var u = i/sides;
+            var x = math.Sin(u*math.Tau);
+            var z = math.Cos(u*math.Tau);
+            var k = b.count;
+            b.Vertex(radius*x,y,radius*z, 0,sign,0, 0.5+x/2,0.5+sign*z/2);
+            b.Vertex(radius*x,y,radius*z, x,0,z, u,1-j);
+            if (i < sides) {
+                if (j == 0) {
+                    b.Triangle(center,k+2,k);
+                    var top = k+1+2*(sides+1)+1;
+                    b.Triangle(k+1,k+3,top);
+                    b.Triangle(k+3,top+2,top);
+                } else { b.Triangle(center,k,k+2); }
+            }
+        }
+    }
+    return b.Finish();
+}

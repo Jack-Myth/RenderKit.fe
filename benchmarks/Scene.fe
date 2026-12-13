@@ -1,0 +1,104 @@
+import rk from "../src/RenderKit";
+import render;
+import window;
+import time;
+import collections;
+import math;
+import os;
+import json;
+import stdio;
+
+def Measure(d: render.Device, renderer: rk.Renderer, target: render.RenderTarget, instanced: bool) {
+    var scene = rk.Scene();
+    var sun = rk.DirectionalLight();
+    sun.Direction = math.Vec3.Create(0.65,-1,0.42);
+    sun.Intensity = 3;
+    sun.Shadow = rk.Shadow();
+    sun.Shadow.Size = 54;
+    sun.Shadow.Depth = 80;
+    scene.Add(sun);
+    var camera = rk.OrthographicCamera(46);
+    camera.Position = math.Vec3.Create(33,52,45);
+    var shape = rk.CylinderGeometry(0.5,1,6);
+    var surface = rk.StandardMaterial(0.35,0.68,0.88,0.35,0.35);
+    var batch: rk.InstancedMesh;
+    if (instanced) {
+        batch = rk.InstancedMesh(shape,surface,1024);
+        scene.Add(batch);
+    }
+    for (var i=0; i<1024; i+=1) {
+        var row = math.Floor(i/32);
+        var x = (i%32-15.5+0.5*(row%2))*0.92;
+        var z = (row-15.5)*0.8;
+        var h = 3+1.8*math.Sin(0.5*x+0.14*z)+0.8*math.Cos(0.66*z);
+        var pos = math.Vec3.Create(x,h*0.5,z);
+        var scale = math.Vec3.Create(1,h,1);
+        if (instanced) {
+            batch.SetMatrixAt(i,math.Mat4.TRS(pos,math.Quat.Identity(),scale));
+        } else {
+            var mesh = rk.Mesh(shape,surface);
+            mesh.Position = pos;
+            mesh.Scale = scale;
+            scene.Add(mesh);
+        }
+    }
+
+    var samples: Array<number> = [];
+    for (var i=0; i<150; i+=1) {
+        var start = time.Monotonic();
+        d.BeginFrame();
+        try { renderer.Render(scene,camera,target); }
+        finally { d.EndFrame(); }
+        if (i>=30) { samples.Add((time.Monotonic()-start)*1000); }
+    }
+    collections.Sort(samples);
+    var stats = d.GetStats();
+    if (renderer.Culled!=0 || renderer.ShadowCulled!=0) { throw Error("benchmark framing changed"); }
+    var result = object();
+    result.instanced = instanced;
+    result.frames = samples.Length;
+    result.p50_ms = samples[59];
+    result.p95_ms = samples[113];
+    result.p99_ms = samples[118];
+    result.draws = renderer.DrawCalls;
+    result.shadow_draws = renderer.ShadowDrawCalls;
+    result.gpu_bytes = stats.GpuBytes;
+    result.texture_bytes = stats.TextureBytes;
+    result.target_bytes = stats.TargetBytes;
+    result.world_updates = renderer.WorldUpdates;
+    shape.Dispose();
+    return result;
+}
+
+def main() {
+    var backend = "d3d11";
+    if (os.Args().Length>0) { backend = os.Args()[0]; }
+    var win = window.Create({Width:320,Height:200,Title:"RenderKit benchmark"});
+    var d = render.Device.Create(win,{Backend:backend,VSync:false});
+    try {
+        var renderer = rk.Renderer(d);
+        var target = render.RenderTarget.Create(d,1280,720);
+        var output = object();
+        output.backend = d.GetBackend();
+        output.width = target.Width;
+        output.height = target.Height;
+        output.meshes = Measure(d,renderer,target,false);
+        // Readbacks are outside the timed region. Compare the same screen
+        // positions, including sky, silhouettes, highlights and cast shadows.
+        var plain = target.ReadImage().GetPixels();
+        output.instances = Measure(d,renderer,target,true);
+        var batched = target.ReadImage().GetPixels();
+        var error = 0;
+        var samples = 0;
+        for (var i=0; i<plain.Length; i+=68) {
+            for (var j=0; j<3; j+=1) {
+                error += math.Abs(plain.Get(i+j)-batched.Get(i+j));
+                samples += 1;
+            }
+        }
+        output.mean_rgb_error = error/samples;
+        if (error/samples>1) { throw Error("instance rendering differs from reference"); }
+        stdio.Console.PrintLine(json.Stringify(output));
+        target.Dispose();
+    } finally { d.Close(); win.Close(); }
+}
