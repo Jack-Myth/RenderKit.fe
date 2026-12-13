@@ -66,6 +66,34 @@ def AsyncLoad(device: render.Device) {
     Check(failed && broken.Done,"async I/O error");
 }
 
+def Jxl(app: rk.Application, gpu: bool) {
+    var d = app.Device;
+    var assets = rk.AssetManager(d,"tests");
+    var texture = assets.LoadTexture("Swatch.jxl");
+    Check(texture.Width==4 && texture.Height==4 && texture.Format=="RGBA8","JXL texture upload");
+    if (gpu) {
+        var scene = rk.Scene();
+        var mat = rk.Material();
+        mat.Unlit = true;
+        mat.Map = texture;
+        scene.Add(rk.Mesh(rk.PlaneGeometry(2,2),mat));
+        var target = render.RenderTarget.Create(d,32,32);
+        d.BeginFrame();
+        try { app.Graphics.Render(scene,rk.OrthographicCamera(2),target); }
+        finally { d.EndFrame(); }
+        var p = target.ReadImage().GetPixel(16,16);
+        Check(math.Abs(p[0]-53)<=1 && math.Abs(p[1]-172)<=1 && math.Abs(p[2]-229)<=1,"JXL color");
+        target.Dispose();
+    }
+    texture.Dispose();
+    var root = render.GltfDocument.Load("tests/Pair.gltf").GetRoot() as object;
+    root.images = [{uri:"Swatch.jxl",mimeType:"image/jxl"}];
+    var model = rk.ImportGltf(d,render.GltfDocument.Parse(json.Stringify(root),"tests"));
+    var part = model.Child(0).Child(0).Child(0) as rk.Mesh;
+    Check((part.Surface as rk.StandardMaterial).EmissiveMap.Width==4,"glTF JXL texture");
+    model.Dispose();
+}
+
 def Texture(app: rk.Application, gpu: bool) {
     var d = app.Device;
     if (os.GetEnv("FEATHER_RENDER_CODECS")=="") {
@@ -122,6 +150,7 @@ def main() {
     var app = rk.Application(128,128,"Assets",backend,true);
     try {
         AsyncLoad(app.Device);
+        Jxl(app,backend!="noop");
         Texture(app,backend!="noop");
     } finally { app.Close(); }
     stdio.Console.PrintLine("Asset tests passed ("+backend+")");

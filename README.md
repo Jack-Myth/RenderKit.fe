@@ -86,6 +86,8 @@ var map = assets.LoadTexture("textures/Plates.png");
 var paint = assets.LoadShaderMaterial("shaders/Motion.hlsl","shaders/Paint.hlsl");
 ```
 
+使用内置 jxldec 的 Feather 时，`assets.LoadTexture("textures/Albedo.jxl")` 可以直接加载 JPEG XL 贴图，无需额外 DLL。加载器按文件内容识别裸码流和容器，取首帧并上传为 RGBA8。已有编码字节时可用 `render.Texture.CreateFromImage(app.Device,render.Image.Decode(bytes))`。法线、遮罩等数据贴图建议使用无损 JXL。glTF 加载器也能读取 JXL 图像，但其他 glTF 工具未必支持这类资源。
+
 普通路径从项目的资源目录读取，`shared://environments/Studio.hdr` 可传给 `LoadHdr`，`rk://shaders/Mesh.hlsl` 指向库资源。用 `Resolve` 获得磁盘路径，可传给 glTF 加载器。用户打开的外部文件和保存位置直接传给原有文件接口。
 
 [Run.ps1](scripts/Run.ps1) 临时设置 `RENDERKIT_ROOT` 和 `RENDERKIT_ASSETS`。自行集成时分别指向包含 src 的 RenderKit 目录和项目资源目录。未设置时分别使用工作目录和其中的 assets。共享目录位于库根目录的 examples/shared。打包运行时，资源从 FeatherPack 的 `FEATHER_BUNDLE_DIR` 下的 assets、shared、rk 读取，程序正常退出后临时文件会被清理。
@@ -619,7 +621,7 @@ if (!request.Done) { request.Cancel(); }
 if (request.Result!=null) { request.Result.Dispose(); }
 ```
 
-后台任务读取整份文档、构建 CPU 网格、读取外部图像并解码 PNG/JPEG。每帧在设备线程调用一次 `Poll(budget)`，每个预算单位上传一个共享网格（含形变数据）或一张纹理，默认预算为 1。KTX2 转码、顶点打包与最后的节点实例化在设备线程执行，单项耗时可能超过一帧。多场景文件也会预加载整份资源。
+后台任务读取整份文档、构建 CPU 网格、读取外部图像并解码 PNG、JPEG 和 JPEG XL。每帧在设备线程调用一次 `Poll(budget)`，每个预算单位上传一个共享网格（含形变数据）或一张纹理，默认预算为 1。KTX2 转码、顶点打包与最后的节点实例化在设备线程执行，单项耗时可能超过一帧。多场景文件也会预加载整份资源。
 
 Progress 从 0 增至 1，前半段表示后台准备，后半段表示上传与实例化。通知在 Poll 内执行。完成时 Result 为 GltfModel，失败时 Poll 抛出错误并释放已上传资源。Cancel 停止后续上传并释放部分结果，后台任务在工作项之间检查取消。底层文件读取和单次解码不会被强制中断。
 

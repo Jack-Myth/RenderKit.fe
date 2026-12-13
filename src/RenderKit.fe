@@ -331,7 +331,7 @@ export class AssetManager {
     def ReadBytes(path: string) { return stdio.IO.ReadAllBytes(this.Resolve(path)); }
     def LoadHdr(path: string) { return render.Texture.LoadHdr(this.device,this.Resolve(path)); }
     def LoadTexture(path: string) {
-        return render.Texture.CreateFromImage(this.device,render.Image.Decode(this.ReadBytes(path)));
+        return render.Texture.CreateFromImage(this.device,render.Image.Load(this.Resolve(path)));
     }
 
     def LoadShaderMaterial(vertex: string, fragment: string) {
